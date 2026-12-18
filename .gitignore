@@ -1,0 +1,8 @@
+/target
+.DS_Store
+
+# Disk images and recovered files: large, and may hold private data
+*.img
+*.dmg
+*.raw
+/recovered

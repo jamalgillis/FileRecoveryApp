@@ -1,0 +1,16 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# The GUI pulls in all of GPUI, so plain `cargo build`/`cargo test` skip it.
+default-members = ["crates/recovery-core", "crates/recovery-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+gpui-macos = "=0.1.1"
+
+[profile.dev]
+debug = 1
