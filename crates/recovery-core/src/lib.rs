@@ -5,16 +5,23 @@
 
 pub mod carve;
 mod control;
+mod drives;
 mod error;
+mod found;
+mod fs;
 mod image;
 mod recover;
+mod scan;
 mod source;
 mod volume;
 
-pub use carve::{Confidence, FoundFile, ScanReport, Signature, default_signatures, scan};
+pub use carve::{Confidence, Signature, default_signatures};
 pub use control::{CancelToken, Control, Progress};
+pub use drives::{Drive, drives};
 pub use error::{Error, Result};
+pub use found::{Extent, FoundFile, read_start};
 pub use image::{ImageReport, create_image};
-pub use recover::{RecoverReport, RecoveredFile, recover};
+pub use recover::{FailedFile, RecoverReport, RecoveredFile, recover};
+pub use scan::{ScanReport, scan};
 pub use source::{BadRange, BlockSource, FileSource};
 pub use volume::ensure_destination_allowed;

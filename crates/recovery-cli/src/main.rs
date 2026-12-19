@@ -81,10 +81,11 @@ impl Filter {
         };
         file.confidence >= min
             && (self.types.is_empty()
-                || self
-                    .types
-                    .iter()
-                    .any(|t| t.eq_ignore_ascii_case(&file.extension)))
+                || self.types.iter().any(|t| {
+                    let same = |t: &str| t.eq_ignore_ascii_case(&file.extension);
+                    let is_jpeg = |t: &str| matches!(t, "jpg" | "jpeg");
+                    same(t) || (is_jpeg(&t.to_lowercase()) && is_jpeg(&file.extension))
+                }))
     }
 }
 
@@ -162,17 +163,18 @@ fn run(command: Command, cancel: CancelToken) -> anyhow::Result<()> {
             } else {
                 writeln!(
                     out,
-                    "{:>14}  {:<5} {:>10}  CONFIDENCE",
-                    "OFFSET", "TYPE", "SIZE"
+                    "{:>14}  {:<5} {:>10}  {:<10}  PATH",
+                    "OFFSET", "TYPE", "SIZE", "CONFIDENCE"
                 )?;
                 for f in &files {
                     writeln!(
                         out,
-                        "{:>14}  {:<5} {:>10}  {}",
+                        "{:>14}  {:<5} {:>10}  {:<10}  {}",
                         f.offset,
                         f.extension,
                         size(f.size),
-                        format!("{:?}", f.confidence).to_lowercase()
+                        format!("{:?}", f.confidence).to_lowercase(),
+                        f.path.as_deref().unwrap_or_default()
                     )?;
                 }
             }
@@ -216,6 +218,17 @@ fn run(command: Command, cancel: CancelToken) -> anyhow::Result<()> {
                 size(report.bytes),
                 to.display()
             );
+            let failures = report.failed.len();
+            for failed in report.failed {
+                let error = anyhow::Error::new(failed.error);
+                eprintln!("{} was not saved: {error:#}", failed.name);
+            }
+            if let Some(error) = report.stopped {
+                return Err(error.into());
+            }
+            if failures > 0 {
+                bail!("{failures} files could not be saved");
+            }
         }
     }
     Ok(())

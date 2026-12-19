@@ -1,5 +1,5 @@
 use super::*;
-use crate::{CancelToken, Error, source::testing::MemSource};
+use crate::{BadRange, CancelToken, Error, ScanReport, scan, source::testing::MemSource};
 
 macro_rules! fixture {
     ($name:literal) => {
@@ -73,12 +73,8 @@ fn back_to_back_files_are_found_exactly() {
     let expected: Vec<_> = fixtures
         .iter()
         .map(|(extension, data)| {
-            let file = FoundFile {
-                offset,
-                size: data.len() as u64,
-                extension: (*extension).to_owned(),
-                confidence: Confidence::High,
-            };
+            let size = data.len() as u64;
+            let file = FoundFile::unnamed(offset, size, extension, Confidence::High);
             offset = (offset + file.size).next_multiple_of(512);
             file
         })

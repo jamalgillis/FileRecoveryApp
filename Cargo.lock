@@ -5922,6 +5922,8 @@ name = "recovery-app"
 version = "0.1.0"
 dependencies = [
  "gpui-macos",
+ "image",
+ "recovery-core",
 ]
 
 [[package]]

@@ -6,6 +6,8 @@ use std::{
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Component, Path, PathBuf},
     process::Command,
+    thread,
+    time::Duration,
 };
 
 use plist::{Dictionary, Value};
@@ -135,6 +137,17 @@ fn all_disks(disk: &str) -> std::result::Result<BTreeSet<String>, String> {
 }
 
 fn backing_file(disk: &str) -> std::result::Result<Option<PathBuf>, String> {
+    // The list can be incomplete while other images come and go.
+    for _ in 0..4 {
+        if let Ok(file) = find_backing_file(disk) {
+            return Ok(file);
+        }
+        thread::sleep(Duration::from_millis(300));
+    }
+    find_backing_file(disk)
+}
+
+fn find_backing_file(disk: &str) -> std::result::Result<Option<PathBuf>, String> {
     let info = plist_output("hdiutil", &["info", "-plist"])?;
     let images = info.get("images").and_then(Value::as_array);
     for image in images
@@ -162,7 +175,7 @@ fn backing_file(disk: &str) -> std::result::Result<Option<PathBuf>, String> {
     Ok(None)
 }
 
-fn plist_output(tool: &str, args: &[&str]) -> std::result::Result<Dictionary, String> {
+pub(crate) fn plist_output(tool: &str, args: &[&str]) -> std::result::Result<Dictionary, String> {
     let path = match tool {
         "diskutil" => "/usr/sbin/diskutil",
         _ => "/usr/bin/hdiutil",
