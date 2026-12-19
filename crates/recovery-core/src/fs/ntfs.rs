@@ -116,6 +116,12 @@ pub(super) fn deleted_files(volume: &mut Volume, boot: &[u8]) -> Result<Vec<Foun
             }
         });
     }
+    volume.used = Some(UsedMap::Bits {
+        pieces: bitmap,
+        first: 0,
+        unit: layout.cluster,
+        msb_first: false,
+    });
     Ok(found)
 }
 

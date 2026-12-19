@@ -103,6 +103,12 @@ pub(super) fn deleted_files(volume: &mut Volume, boot: &[u8]) -> Result<Vec<Foun
             .first()
             .is_some_and(|p| !live.contains(&(p.pos, f.size)))
     });
+    volume.used = Some(UsedMap::Bits {
+        pieces: bitmap,
+        first: clusters.heap,
+        unit: clusters.size,
+        msb_first: false,
+    });
     Ok(files.into_iter().filter_map(|f| volume.found(f)).collect())
 }
 

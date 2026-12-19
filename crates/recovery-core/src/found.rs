@@ -34,6 +34,10 @@ pub struct FoundFile {
     /// The contents, for small files kept inside filesystem metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline: Option<Vec<u8>>,
+    /// Whether its place on the disk is in use, so it was most likely never
+    /// deleted. Only known for files found by content.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub existing: bool,
 }
 
 impl FoundFile {
@@ -49,6 +53,7 @@ impl FoundFile {
             modified: None,
             extents: vec![],
             inline: None,
+            existing: false,
         }
     }
 

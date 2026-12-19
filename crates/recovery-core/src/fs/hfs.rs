@@ -125,6 +125,12 @@ pub(super) fn deleted_files(volume: &mut Volume, header: &[u8]) -> Result<Vec<Fo
         }));
     }
     found.sort_by_key(|f| f.offset);
+    volume.used = Some(UsedMap::Bits {
+        pieces: bitmap,
+        first: 0,
+        unit: block,
+        msb_first: true,
+    });
     Ok(found)
 }
 

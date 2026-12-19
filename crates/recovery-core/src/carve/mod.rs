@@ -17,7 +17,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Control, FoundFile, Progress, Result};
+use crate::{Control, FoundFile, Progress, Result, fs::UsedSpace};
 pub use reader::Reader;
 
 /// How sure we are that a result is one whole, undamaged file.
@@ -128,6 +128,7 @@ pub(crate) fn starts_like(signature: &Signature, head: &[u8; 16]) -> bool {
 pub(crate) fn carve(
     reader: &mut Reader,
     signatures: &[Signature],
+    used: &[UsedSpace],
     files: &mut Vec<FoundFile>,
     on_found: &mut dyn FnMut(&FoundFile),
     control: &mut Control,
@@ -171,13 +172,16 @@ pub(crate) fn carve(
             } else {
                 carved.confidence
             };
-            let file = FoundFile::unnamed(pos, carved.size, carved.extension, confidence);
+            let mut file = FoundFile::unnamed(pos, carved.size, carved.extension, confidence);
             // Whatever is inside a complete file belongs to it. A damaged one
             // may have run into other files, so keep looking there.
             if file.confidence == Confidence::High {
                 next = (pos + file.size).next_multiple_of(SECTOR);
             }
             if already.is_none() {
+                for space in used {
+                    file.existing |= space.contains(reader, pos)?;
+                }
                 on_found(&file);
                 files.push(file);
             }

@@ -196,6 +196,20 @@ fn recovers_deleted_files(filesystem: &str) {
         !paths.iter().any(|p| p.ends_with("still here.txt")),
         "{filesystem}: a file that still exists is in {paths:#?}"
     );
+    // A photo that was never deleted is left out unless asked for.
+    let photo = fs::metadata(tree.join("photo.jpg")).unwrap().len();
+    let existing = |list: &str| {
+        let is_photo = |f: &serde_json::Value| f["existing"] == true && f["size"] == photo;
+        results(list).iter().filter(|f| is_photo(f)).count()
+    };
+    assert_eq!(existing(&list), 0, "{filesystem}");
+    let full_list = path("full.json");
+    fs::write(
+        &full_list,
+        succeeds(&["scan", "--json", "--existing", image]),
+    )
+    .unwrap();
+    assert_eq!(existing(&full_list), 1, "{filesystem}");
     for (folder, args) in [
         ("device", vec![disk.0.as_str()]),
         ("image", vec![image]),

@@ -69,6 +69,8 @@ pub struct Found {
     keys: Vec<Keys>,
     /// Indexes into `files`.
     pub ticked: HashSet<usize>,
+    /// How many files are still on the source.
+    pub existing: usize,
     pub finished: bool,
     pub unreadable: u64,
 }
@@ -114,6 +116,8 @@ pub struct Results {
     /// Indexes into the files, filtered and in display order.
     rows: Vec<usize>,
     pub filter: usize,
+    /// Whether to list files that were most likely never deleted.
+    pub show_existing: bool,
     query: String,
     sort: Option<(usize, ColumnSort)>,
     /// The file whose row is selected.
@@ -136,6 +140,7 @@ impl Results {
                 name: natural_key(&file.file_name()),
                 folder: natural_key(folder(&file)),
             });
+            self.found.existing += usize::from(file.existing);
             self.found.files.push(file);
         }
         let new = first..self.found.files.len();
@@ -152,7 +157,8 @@ impl Results {
     fn matches(&self, index: usize) -> bool {
         let file = &self.found.files[index];
         let kind = FILTERS[self.filter].1;
-        kind.is_none_or(|k| k == Kind::of(file))
+        (self.show_existing || !file.existing)
+            && kind.is_none_or(|k| k == Kind::of(file))
             && (self.query.is_empty()
                 || file.file_name().to_lowercase().contains(&self.query)
                 || folder(file).to_lowercase().contains(&self.query))
@@ -202,6 +208,16 @@ impl Results {
 
     pub fn shown(&self) -> usize {
         self.rows.len()
+    }
+
+    /// How many files there are without a filter or search.
+    pub fn total(&self) -> usize {
+        let hidden = if self.show_existing {
+            0
+        } else {
+            self.found.existing
+        };
+        self.found.files.len() - hidden
     }
 
     /// How many ticked files the filter or search hides.
@@ -458,6 +474,11 @@ impl TableDelegate for Results {
     ) -> impl IntoElement {
         let (title, text) = if self.found.files.is_empty() {
             self.hint
+        } else if self.total() == 0 {
+            (
+                "No deleted files found",
+                "Everything found is still on this source.",
+            )
         } else {
             ("No matches", "No found file matches the filter.")
         };
@@ -492,6 +513,7 @@ mod tests {
             modified: None,
             extents: vec![],
             inline: None,
+            existing: false,
         }
     }
 
@@ -499,6 +521,22 @@ mod tests {
         (0..results.shown())
             .map(|row| results.file_at(row).unwrap().file_name())
             .collect()
+    }
+
+    #[test]
+    fn files_that_still_exist_are_only_shown_when_asked_for() {
+        let mut results = Results::default();
+        let existing = FoundFile {
+            existing: true,
+            ..file("there.jpg", 1)
+        };
+        results.add([file("gone.jpg", 1), existing]);
+        assert_eq!(names(&results), ["gone.jpg"]);
+        assert_eq!(results.total(), 1);
+        results.show_existing = true;
+        results.refresh();
+        assert_eq!(names(&results).len(), 2);
+        assert_eq!(results.total(), 2);
     }
 
     #[test]
