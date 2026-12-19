@@ -3,12 +3,14 @@
 use std::{io::Cursor, sync::Arc};
 
 use gpui_macos::gpui_kit::RenderImage;
+use image::error::{LimitError, LimitErrorKind};
 use image::{DynamicImage, Frame, ImageDecoder, ImageError, ImageFormat, ImageReader, ImageResult};
-use recovery_core::{BlockSource, FoundFile, read_start};
+use recovery_core::{BlockSource, CancelToken, FoundFile, read_start};
 
 const MAX_IMAGE: u64 = 64 << 20;
 /// The preview is smaller than this, even on a Retina display.
 const MAX_SIDE: u32 = 1024;
+const MAX_DECODED: u64 = 512 << 20;
 const MAX_TEXT: u64 = 32 << 10;
 
 #[derive(Clone)]
@@ -21,7 +23,7 @@ pub enum Preview {
 }
 
 /// Reads the source, so call this in the background.
-pub fn load(source: &dyn BlockSource, file: &FoundFile) -> Preview {
+pub fn load(source: &dyn BlockSource, file: &FoundFile, cancel: &CancelToken) -> Preview {
     let format = match file.extension.as_str() {
         "jpg" | "jpeg" => Some(ImageFormat::Jpeg),
         "png" => Some(ImageFormat::Png),
@@ -35,7 +37,7 @@ pub fn load(source: &dyn BlockSource, file: &FoundFile) -> Preview {
         if file.size > MAX_IMAGE {
             return Preview::None("Too large to preview");
         }
-        return match read_start(source, file, MAX_IMAGE) {
+        return match read_start(source, file, MAX_IMAGE, cancel) {
             Ok(data) => match decode(&data, format) {
                 Ok(image) => Preview::Image(image),
                 Err(ImageError::Limits(_)) => Preview::None("Too large to preview"),
@@ -44,7 +46,7 @@ pub fn load(source: &dyn BlockSource, file: &FoundFile) -> Preview {
             Err(_) => Preview::None("Cannot be read"),
         };
     }
-    match read_start(source, file, MAX_TEXT) {
+    match read_start(source, file, MAX_TEXT, cancel) {
         Ok(data) => text(&data).map_or(Preview::None("No preview"), Preview::Text),
         Err(_) => Preview::None("Cannot be read"),
     }
@@ -55,6 +57,11 @@ pub fn load(source: &dyn BlockSource, file: &FoundFile) -> Preview {
 /// never finishes on a damaged GIF.
 fn decode(data: &[u8], format: ImageFormat) -> ImageResult<Arc<RenderImage>> {
     let mut decoder = ImageReader::with_format(Cursor::new(data), format).into_decoder()?;
+    // A damaged header can claim any size, and not every format checks it.
+    if decoder.total_bytes() > MAX_DECODED {
+        let kind = LimitErrorKind::InsufficientMemory;
+        return Err(ImageError::Limits(LimitError::from_kind(kind)));
+    }
     let orientation = decoder.orientation()?;
     let mut image = DynamicImage::from_decoder(decoder)?;
     if image.width().max(image.height()) > MAX_SIDE {
@@ -94,6 +101,11 @@ mod tests {
         let image = decode(anim, ImageFormat::Gif).unwrap();
         assert_eq!(image.frame_count(), 1);
         assert!(decode(&anim[..40], ImageFormat::Gif).is_err());
+
+        let mut huge = anim.to_vec();
+        huge[6..10].copy_from_slice(&[0x30, 0x75, 0x30, 0x75]);
+        let refused = decode(&huge, ImageFormat::Gif);
+        assert!(matches!(refused, Err(ImageError::Limits(_))));
 
         let mut wide = Cursor::new(Vec::new());
         let pixels = DynamicImage::new_rgb8(20_000, 10);

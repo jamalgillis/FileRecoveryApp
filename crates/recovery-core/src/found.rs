@@ -78,19 +78,27 @@ impl FoundFile {
     }
 }
 
-/// The first bytes of a file, at most `limit`, for a preview.
-pub fn read_start(source: &dyn BlockSource, file: &FoundFile, limit: u64) -> Result<Vec<u8>> {
-    let failed = || format!("cannot read {}", file.file_name());
-    let contents = Contents::new(source, file)
-        .ok_or_else(|| Error::io(failed())(io::ErrorKind::InvalidInput.into()))?;
+/// The first bytes of a file, at most `limit`, for a preview. Gives up if much
+/// of it cannot be read, rather than wear out a failing drive.
+pub fn read_start(
+    source: &dyn BlockSource,
+    file: &FoundFile,
+    limit: u64,
+    cancel: &CancelToken,
+) -> Result<Vec<u8>> {
+    const CHUNK: usize = 64 << 10;
+    let failed =
+        |kind: io::ErrorKind| Error::io(format!("cannot read {}", file.file_name()))(kind.into());
+    let contents =
+        Contents::new(source, file).ok_or_else(|| failed(io::ErrorKind::InvalidInput))?;
     let mut data = vec![0; file.size.min(limit) as usize];
-    read_tolerant(
-        &contents,
-        &mut data,
-        0,
-        &CancelToken::default(),
-        &mut vec![],
-    )?;
+    let mut bad = Vec::new();
+    for (i, part) in data.chunks_mut(CHUNK).enumerate() {
+        read_tolerant(&contents, part, (i * CHUNK) as u64, cancel, &mut bad)?;
+        if bad.iter().map(|b| b.len).sum::<u64>() >= CHUNK as u64 {
+            return Err(failed(io::ErrorKind::InvalidData));
+        }
+    }
     Ok(data)
 }
 
@@ -177,5 +185,23 @@ impl BlockSource for Contents<'_> {
             done += n;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::testing::MemSource;
+
+    #[test]
+    fn a_preview_survives_a_bad_sector_but_not_a_bad_area() {
+        let mut source = MemSource::new(vec![7; 1 << 20]);
+        let file = FoundFile::unnamed(0, 1 << 20, "jpg", Confidence::High);
+        let read = |source: &MemSource| read_start(source, &file, 1 << 20, &CancelToken::default());
+        source.bad_sectors = vec![3];
+        let data = read(&source).unwrap();
+        assert_eq!((data[3 * 512], data[4 * 512]), (0, 7));
+        source.bad_sectors = (0..2048).collect();
+        assert!(read(&source).is_err());
     }
 }

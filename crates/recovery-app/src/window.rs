@@ -21,7 +21,7 @@ use gpui_macos::{
     native_spinner, progress, search_field, sidebar, sidebar_item, sidebar_section, status_bar,
     title_bar,
 };
-use recovery_core::{Drive, Error, FoundFile, Progress, RecoverReport, drives};
+use recovery_core::{CancelToken, Drive, Error, FoundFile, Progress, RecoverReport, drives};
 
 use crate::{
     CloseWindow, OpenImage, format,
@@ -80,6 +80,7 @@ pub struct MainWindow {
     message: Option<Message>,
     previewed: Option<(FoundFile, Preview)>,
     preview_task: Task<()>,
+    preview_cancel: CancelToken,
     focus: FocusHandle,
 }
 
@@ -133,6 +134,7 @@ impl MainWindow {
             message: None,
             previewed: None,
             preview_task: Task::ready(()),
+            preview_cancel: CancelToken::default(),
             focus,
         };
         this.refresh_drives(cx);
@@ -430,6 +432,9 @@ impl MainWindow {
     /// Shows a file, given by its index in the results, or nothing.
     fn show_preview(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
         self.preview_task = Task::ready(());
+        // Dropping the task does not stop a read that has begun.
+        self.preview_cancel.cancel();
+        self.preview_cancel = CancelToken::default();
         if let Some((_, Preview::Image(image))) = self.previewed.take() {
             // Frees its texture. Deferred, since the window may be in use now.
             cx.defer(move |cx| cx.drop_image(image, None));
@@ -442,7 +447,10 @@ impl MainWindow {
         });
         if let (Some(file), Some(source)) = (file, source) {
             self.previewed = Some((file.clone(), Preview::Loading));
-            let load = cx.background_spawn(async move { preview::load(&*source, &file) });
+            let load = {
+                let cancel = self.preview_cancel.clone();
+                cx.background_spawn(async move { preview::load(&*source, &file, &cancel) })
+            };
             // Replacing the task drops an outdated preview.
             self.preview_task = cx.spawn(async move |this, cx| {
                 let loaded = load.await;
