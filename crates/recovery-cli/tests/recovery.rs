@@ -3,6 +3,7 @@
 #![cfg(target_os = "macos")]
 
 use std::{
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
     process::{Command, Output},
@@ -134,16 +135,37 @@ fn same_path(filesystem: &str, found: &Path, original: &Path) -> bool {
         })
 }
 
+/// Whether all the data of `tree` is in the image. APFS often overwrites some
+/// of it while deleting, and then nothing could recover it.
+fn still_holds(image: &Path, tree: &Path) -> bool {
+    const BLOCK: usize = 4096;
+    let image = fs::read(image).unwrap();
+    let blocks: HashSet<&[u8]> = image.chunks(BLOCK).collect();
+    files_in(tree).iter().all(|file| {
+        let mut data = fs::read(tree.join(file)).unwrap();
+        data.resize(data.len().next_multiple_of(BLOCK), 0);
+        data.chunks(BLOCK).all(|block| blocks.contains(block))
+    })
+}
+
 fn recovers_deleted_files(filesystem: &str) {
     let temp = tempfile::tempdir().unwrap();
     let image = temp.path().join("disk.img");
     let image = image.to_str().unwrap();
     let tree = temp.path().join("tree");
     make_tree(&tree);
-    sh(
-        repo().join("scripts/make-test-image.sh").to_str().unwrap(),
-        &[filesystem, tree.to_str().unwrap(), image],
-    );
+    let script = repo().join("scripts/make-test-image.sh");
+    for attempt in 1.. {
+        sh(
+            script.to_str().unwrap(),
+            &[filesystem, tree.to_str().unwrap(), image],
+        );
+        if filesystem != "apfs" || still_holds(Path::new(image), &tree) {
+            break;
+        }
+        assert!(attempt < 20, "macOS keeps overwriting deleted files");
+        fs::remove_file(image).unwrap();
+    }
     let (_ram, other_volume) = Disk::ram("HFS+", &format!("rec-{filesystem}-"));
     let path = |name: &str| other_volume.join(name).to_str().unwrap().to_owned();
 
@@ -244,7 +266,7 @@ fn a_name_the_destination_rejects_does_not_stop_the_others() {
             "offset": 0, "size": size, "extension": "jpg", "confidence": "high", "path": path,
         })
     };
-    let deep = format!("{}/deep.jpg", ["a long folder name"; 60].join("/"));
+    let deep = format!("{}/été.jpg", ["a long folder name"; 60].join("/"));
     let list = folder.join("list.json");
     let files = [
         file("a.jpg", size),
@@ -272,7 +294,7 @@ fn a_name_the_destination_rejects_does_not_stop_the_others() {
     saved.sort();
     assert_eq!(
         saved,
-        ["a.jpg", "b_.jpg", "c.jpg", "deep.jpg"].map(PathBuf::from)
+        ["a.jpg", "b_.jpg", "c.jpg", "été.jpg"].map(PathBuf::from)
     );
     for name in saved {
         assert!(fs::read(out.join(name)).unwrap() == fs::read(image).unwrap());

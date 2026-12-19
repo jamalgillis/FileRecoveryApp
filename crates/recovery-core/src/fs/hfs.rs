@@ -80,10 +80,10 @@ pub(super) fn deleted_files(volume: &mut Volume, header: &[u8]) -> Result<Vec<Fo
                     if is_temporary(id, &file.name) {
                         continue;
                     }
-                    // Keep the latest version.
-                    let newer = |old: &File| {
-                        (file.modified, file.fork.size) > (old.modified, old.fork.size)
-                    };
+                    // Keep the latest version, but a file is emptied before it
+                    // is removed.
+                    let rank = |f: &File| (f.fork.size > 0, f.modified, f.fork.size);
+                    let newer = |old: &File| rank(&file) > rank(old);
                     if !live.contains(&id) && files.get(&id).is_none_or(newer) {
                         files.insert(id, file);
                     }

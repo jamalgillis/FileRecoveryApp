@@ -219,9 +219,19 @@ fn a_stale_fat32_entry_is_not_trusted() {
 
     // Windows erased the upper half of cluster 70000.
     let mut volume = Fat32::new();
-    volume.put(2, &fat_entry(b"\xe5EPORT  TXT", 0x20, 70_000 - 65_536, 5));
+    volume.put(
+        2,
+        &[
+            fat_entry(b"\xe5EPORT  TXT", 0x20, 70_000 - 65_536, 5),
+            // Deleted by macOS, which keeps the number whole.
+            fat_entry(b"\xe5THER   TXT", 0x20, 71_000, 5),
+        ]
+        .concat(),
+    );
+    volume.put(71_000, b"other");
     volume.put(70_000, b"right");
     volume.put(70_000 - 65_536, b"wrong");
     let files = scan_all(volume);
     assert_eq!(files[0].confidence, Confidence::Low);
+    assert_eq!(files[1].confidence, Confidence::Medium);
 }

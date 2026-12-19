@@ -114,16 +114,19 @@ fn save(
             io::ErrorKind::InvalidInput.into(),
         )
     })?;
+    // Under a name of its own until it is whole, in case we are interrupted. If
+    // its folders or name are not accepted, go without them.
     let mut name = file.file_name();
-    // Under a name of its own until it is whole, in case we are interrupted.
-    let (parent, partial, mut out) = match create_in_place(source, file, folder) {
-        Err(Error::Io { source, .. }) if is_rejected_name(&source) => {
-            name = name.replace(|c: char| !c.is_ascii(), "_");
-            let (partial, out) = create_file(folder, &partial_name(&name))?;
-            (folder.to_owned(), partial, out)
+    let plain = name.replace(|c: char| !c.is_ascii(), "_");
+    let mut created = create_in_place(source, file, folder);
+    for simpler in [name.clone(), plain] {
+        if matches!(&created, Err(Error::Io { source, .. }) if is_rejected_name(source)) {
+            created = create_file(folder, &partial_name(&simpler))
+                .map(|(partial, out)| (folder.to_owned(), partial, out));
+            name = simpler;
         }
-        result => result?,
-    };
+    }
+    let (parent, partial, mut out) = created?;
     let saved = copy_contents(&contents, &partial, &mut out, copied, cancel).and_then(|bad| {
         // Dates are a bonus; some filesystems refuse odd ones.
         let _ = out.set_times(times(file));

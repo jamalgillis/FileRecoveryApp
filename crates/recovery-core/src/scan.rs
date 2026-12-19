@@ -138,9 +138,14 @@ fn fits_name(content: &str, extension: &str) -> bool {
         "pdf" => matches!(extension, "pdf" | "ai"),
         "png" | "gif" | "mp3" => extension == content,
         // Many formats are built on ZIP and MP4, so only rule out others.
-        _ => !matches!(
-            extension,
-            "jpg" | "jpeg" | "png" | "gif" | "pdf" | "mp3" | "txt"
-        ),
+        _ => {
+            let other = matches!(
+                extension,
+                "jpg" | "jpeg" | "png" | "gif" | "pdf" | "mp3" | "txt"
+            );
+            let zip = |e: &str| matches!(e, "zip" | "docx" | "xlsx" | "pptx");
+            let video = |e: &str| matches!(e, "mp4" | "mov" | "m4a" | "m4v");
+            !other && !(zip(content) && video(extension)) && !(video(content) && zip(extension))
+        }
     }
 }

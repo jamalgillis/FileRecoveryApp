@@ -24,7 +24,6 @@ pub(super) fn deleted_files(volume: &mut Volume, boot: &[u8]) -> Result<Vec<Foun
     let mut files: Vec<Deleted> = Vec::new();
     // Windows erases the upper half of a deleted entry's cluster number; macOS
     // does not.
-    let mut upper_half_kept = false;
     let mut doubtful = Vec::new();
     let mut live = HashSet::new();
     let mut folders = FolderQueue::new((root, Vec::<String>::new()));
@@ -69,7 +68,6 @@ pub(super) fn deleted_files(volume: &mut Volume, boot: &[u8]) -> Result<Vec<Foun
 
         for entry in entries(&data) {
             let gone = deleted || entry.deleted;
-            upper_half_kept |= entry.deleted && entry.cluster >= UPPER_HALF;
             let mut path = path.clone();
             path.push(entry.name);
             if entry.attributes & DIRECTORY != 0 {
@@ -102,17 +100,21 @@ pub(super) fn deleted_files(volume: &mut Volume, boot: &[u8]) -> Result<Vec<Foun
             });
         }
     }
-    if !upper_half_kept {
-        for (i, cluster) in doubtful {
-            // The file may be at any of these instead.
-            let others = (1..=16).map(|n| cluster + n * UPPER_HALF);
-            for other in others.take_while(|c| clusters.contains(*c)) {
-                let start = clusters.piece(other).pos.unwrap_or(0);
-                if !in_use(volume, other)? && volume.bytes(start, 512)?.iter().any(|b| *b != 0) {
-                    files[i].confidence = Confidence::Low;
-                    break;
-                }
+    // Large volumes have many places to check, so stop when it takes too long.
+    let mut checks = 10_000;
+    for (i, cluster) in doubtful {
+        let mut other = cluster + UPPER_HALF;
+        while clusters.contains(other) {
+            let start = clusters.piece(other).pos.unwrap_or(0);
+            if checks == 0
+                || !in_use(volume, other)? && volume.bytes(start, 512)?.iter().any(|b| *b != 0)
+            {
+                // The file may be there instead.
+                files[i].confidence = Confidence::Low;
+                break;
             }
+            checks -= 1;
+            other += UPPER_HALF;
         }
     }
     // The old name of a file that was only moved or renamed.
