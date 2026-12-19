@@ -8,4 +8,9 @@ publish.workspace = true
 gpui-macos.workspace = true
 # The version GPUI uses, whose image type it shares.
 image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
+# The versions gpui-macos uses.
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-foundation = "0.3"
+objc2-quick-look-ui = "0.3"
 recovery-core = { version = "0.1.0", path = "../recovery-core" }
