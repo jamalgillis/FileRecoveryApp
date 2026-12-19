@@ -33,10 +33,14 @@ pub(super) fn deleted_files(volume: &mut Volume, boot: &[u8]) -> Result<Vec<Foun
 
     let mut files = Vec::new();
     let mut live = HashSet::new();
-    let mut seen = HashSet::from([root]);
-    let mut folders = vec![(root_data, Vec::<String>::new(), false)];
-    while let Some((data, path, deleted)) = folders.pop() {
-        for entry in entries(&data) {
+    let mut seen = HashSet::new();
+    let root_pieces = clusters.pieces(&chain);
+    let mut folders = FolderQueue::new((root, root_pieces, Vec::<String>::new()));
+    while let Some(((first, pieces, path), deleted)) = folders.pop() {
+        if !seen.insert(first) {
+            continue;
+        }
+        for entry in entries(&read_all(volume, &pieces)?) {
             let gone = deleted || entry.deleted;
             let is_folder = entry.attributes & DIRECTORY != 0;
             let needed = clusters.needed(entry.size);
@@ -76,8 +80,8 @@ pub(super) fn deleted_files(volume: &mut Volume, boot: &[u8]) -> Result<Vec<Foun
             path.push(entry.name);
             if is_folder {
                 // Entries have checksums, so a reused folder yields nothing.
-                if entry.size <= MAX_FOLDER && seen.insert(entry.cluster) {
-                    folders.push((read_all(volume, &pieces)?, path, gone));
+                if entry.size <= MAX_FOLDER {
+                    folders.push((entry.cluster, pieces, path), gone);
                 }
             } else if gone {
                 files.push(Deleted {

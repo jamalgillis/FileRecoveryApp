@@ -2,13 +2,14 @@
 # Makes a raw disk image of a volume on which everything in a folder was saved
 # and then deleted. Needs no root access.
 #
-# It also leaves fragmented.zip, if given, in several pieces.
+# It also leaves fragmented.zip, if given, in several pieces, and a renamed
+# folder that still exists, from which only gone.txt was deleted.
 #
 # usage: make-test-image.sh fat32|exfat|hfs|apfs <folder> <new-image.img>
 set -euo pipefail
 
 if [ $# -ne 3 ]; then
-    sed -n '7s/^# //p' "$0" >&2
+    sed -n '8s/^# //p' "$0" >&2
     exit 2
 fi
 fs=$1 files=$2 image=$3
@@ -62,6 +63,11 @@ if [ -e "$files/fragmented.zip" ]; then
     dd if="$files/fragmented.zip" bs=64k skip=4 2>/dev/null >>"$mount_point/fragmented.zip"
 fi
 echo "this file was not deleted" >"$mount_point/kept.txt"
+renamed="$mount_point/Renamed to a longer name and still here"
+mkdir "$mount_point/untitled folder"
+mv "$mount_point/untitled folder" "$renamed"
+echo "neither was this one" >"$renamed/still here.txt"
+echo "this one was deleted" >"$renamed/gone.txt"
 sync
 detach
 
@@ -70,5 +76,6 @@ attach -mountpoint "$mount_point"
 for file in "$files"/*; do
     rm -rf "$mount_point/$(basename "$file")"
 done
+rm "$mount_point/Renamed to a longer name and still here/gone.txt"
 sync
 detach

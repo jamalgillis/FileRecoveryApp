@@ -106,13 +106,19 @@ fn check_contents(
         if !carve::starts_like(signature, &head) {
             continue;
         }
+        reader.set_window(0, file.size.min(signature.max_size));
         let Some(carved) = (signature.carve)(&mut reader)? else {
             continue;
         };
+        let whole = carved.confidence == Confidence::High && carved.size == file.size;
+        if !whole && !fits_name(carved.extension, &file.extension) {
+            // Another file has taken its place.
+            return Ok(Confidence::Low);
+        }
         let damaged = carved.confidence == Confidence::Low || reader.has_bad_bytes(0, file.size);
         return Ok(if damaged {
             Confidence::Low
-        } else if carved.confidence == Confidence::High && carved.size == file.size {
+        } else if whole {
             Confidence::High
         } else {
             file.confidence
@@ -123,4 +129,18 @@ fn check_contents(
         "jpg" | "jpeg" | "png" | "gif" | "pdf" | "docx" | "xlsx" | "pptx" => Confidence::Low,
         _ => file.confidence,
     })
+}
+
+/// Whether a file with this content could have this extension.
+fn fits_name(content: &str, extension: &str) -> bool {
+    match content {
+        "jpg" => matches!(extension, "jpg" | "jpeg" | "jpe" | "jfif" | "mpo" | "thm"),
+        "pdf" => matches!(extension, "pdf" | "ai"),
+        "png" | "gif" | "mp3" => extension == content,
+        // Many formats are built on ZIP and MP4, so only rule out others.
+        _ => !matches!(
+            extension,
+            "jpg" | "jpeg" | "png" | "gif" | "pdf" | "mp3" | "txt"
+        ),
+    }
 }

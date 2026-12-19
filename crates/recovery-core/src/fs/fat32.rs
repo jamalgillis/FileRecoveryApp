@@ -9,6 +9,8 @@ use super::*;
 const IN_USE_MASK: u32 = 0x0fff_ffff;
 const ENTRY: usize = 32;
 const DIRECTORY: u8 = 0x10;
+const UPPER_HALF: u64 = 0x1_0000;
+const LONG_NAME: u8 = 0x0f;
 /// The format's own limit on a folder.
 const MAX_FOLDER: u64 = 65536 * ENTRY as u64;
 
@@ -19,11 +21,18 @@ pub(super) fn deleted_files(volume: &mut Volume, boot: &[u8]) -> Result<Vec<Foun
     let in_use =
         |volume: &mut Volume, cluster| Ok(clusters.fat_entry(volume, cluster)? & IN_USE_MASK != 0);
 
-    let mut files = Vec::new();
+    let mut files: Vec<Deleted> = Vec::new();
+    // Windows erases the upper half of a deleted entry's cluster number; macOS
+    // does not.
+    let mut upper_half_kept = false;
+    let mut doubtful = Vec::new();
     let mut live = HashSet::new();
-    let mut seen = HashSet::from([root]);
-    let mut folders = vec![(root, Vec::<String>::new(), false)];
-    while let Some((first, path, deleted)) = folders.pop() {
+    let mut folders = FolderQueue::new((root, Vec::<String>::new()));
+    let mut seen = HashSet::new();
+    while let Some(((first, path), deleted)) = folders.pop() {
+        if !seen.insert(first) {
+            continue;
+        }
         let limit = clusters.needed(MAX_FOLDER);
         let chain = if !deleted {
             clusters.chain(volume, first, limit, IN_USE_MASK)?
@@ -41,9 +50,7 @@ pub(super) fn deleted_files(volume: &mut Volume, boot: &[u8]) -> Result<Vec<Foun
                     // A folder starts with an entry for itself.
                     data.starts_with(b".          ") && first_cluster(&data) == first
                 } else {
-                    data.iter().take(11).all(|b| *b >= 0x20)
-                        && !data.starts_with(b".")
-                        && data.get(11).is_some_and(|a| *a != 0 && a & 0xc0 == 0)
+                    is_entry(&data)
                 };
                 if !belongs {
                     break;
@@ -62,11 +69,12 @@ pub(super) fn deleted_files(volume: &mut Volume, boot: &[u8]) -> Result<Vec<Foun
 
         for entry in entries(&data) {
             let gone = deleted || entry.deleted;
+            upper_half_kept |= entry.deleted && entry.cluster >= UPPER_HALF;
             let mut path = path.clone();
             path.push(entry.name);
             if entry.attributes & DIRECTORY != 0 {
-                if clusters.contains(entry.cluster) && seen.insert(entry.cluster) {
-                    folders.push((entry.cluster, path, gone));
+                if clusters.contains(entry.cluster) {
+                    folders.push((entry.cluster, path), gone);
                 }
                 continue;
             }
@@ -81,6 +89,9 @@ pub(super) fn deleted_files(volume: &mut Volume, boot: &[u8]) -> Result<Vec<Foun
                 clusters.guess(entry.cluster, clusters.needed(entry.size), |c| {
                     in_use(volume, c)
                 })?;
+            if entry.cluster < UPPER_HALF {
+                doubtful.push((files.len(), entry.cluster));
+            }
             files.push(Deleted {
                 path,
                 size: entry.size,
@@ -89,6 +100,19 @@ pub(super) fn deleted_files(volume: &mut Volume, boot: &[u8]) -> Result<Vec<Foun
                 pieces: clusters.pieces(&found),
                 confidence,
             });
+        }
+    }
+    if !upper_half_kept {
+        for (i, cluster) in doubtful {
+            // The file may be at any of these instead.
+            let others = (1..=16).map(|n| cluster + n * UPPER_HALF);
+            for other in others.take_while(|c| clusters.contains(*c)) {
+                let start = clusters.piece(other).pos.unwrap_or(0);
+                if !in_use(volume, other)? && volume.bytes(start, 512)?.iter().any(|b| *b != 0) {
+                    files[i].confidence = Confidence::Low;
+                    break;
+                }
+            }
         }
     }
     // The old name of a file that was only moved or renamed.
@@ -101,7 +125,7 @@ pub(super) fn deleted_files(volume: &mut Volume, boot: &[u8]) -> Result<Vec<Foun
 }
 
 /// The clusters and the root folder's first one, if this is FAT32.
-fn layout(boot: &[u8], len: u64) -> Option<(Clusters, u64)> {
+pub(super) fn layout(boot: &[u8], len: u64) -> Option<(Clusters, u64)> {
     let sector = u64::from(le16(boot, 11));
     let per_cluster = u64::from(*boot.get(13)?);
     let reserved = u64::from(le16(boot, 14));
@@ -143,6 +167,21 @@ struct Entry {
     modified: Option<i64>,
 }
 
+/// Whether a cluster of a folder could start like this.
+fn is_entry(data: &[u8]) -> bool {
+    let Some(entry) = data.first_chunk::<ENTRY>() else {
+        return false;
+    };
+    let attributes = entry[11];
+    if attributes == LONG_NAME {
+        return entry[12] == 0 && le16(entry, 26) == 0;
+    }
+    entry[..11].iter().all(|b| *b >= 0x20)
+        && entry[0] != b'.'
+        && attributes != 0
+        && attributes & 0xc0 == 0
+}
+
 fn first_cluster(entry: &[u8]) -> u64 {
     u64::from(le16(entry, 20)) << 16 | u64::from(le16(entry, 26))
 }
@@ -156,7 +195,7 @@ fn entries(folder: &[u8]) -> Vec<Entry> {
         if entry[0] == 0 {
             break;
         }
-        if attributes & 0x3f == 0x0f {
+        if attributes & 0x3f == LONG_NAME {
             long.push(entry);
             continue;
         }

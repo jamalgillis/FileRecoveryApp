@@ -118,6 +118,10 @@ fn files_in(root: &Path) -> Vec<PathBuf> {
     files
 }
 
+fn results(list: &str) -> Vec<serde_json::Value> {
+    serde_json::from_slice(&fs::read(list).unwrap()).unwrap()
+}
+
 /// Whether `found` is `original`. Deleting a file on FAT32 erases the first
 /// letter of short names.
 fn same_path(filesystem: &str, found: &Path, original: &Path) -> bool {
@@ -157,6 +161,19 @@ fn recovers_deleted_files(filesystem: &str) {
     // Recover from the device, the image, and a saved list.
     let list = path("list.json");
     fs::write(&list, succeeds(&["scan", "--json", image])).unwrap();
+    let paths: Vec<_> = results(&list)
+        .iter()
+        .filter_map(|f| f["path"].as_str().map(PathBuf::from))
+        .collect();
+    let gone = Path::new("Renamed to a longer name and still here/gone.txt");
+    assert!(
+        paths.iter().any(|p| same_path(filesystem, p, gone)),
+        "{filesystem}: {paths:#?}"
+    );
+    assert!(
+        !paths.iter().any(|p| p.ends_with("still here.txt")),
+        "{filesystem}: a file that still exists is in {paths:#?}"
+    );
     for (folder, args) in [
         ("device", vec![disk.0.as_str()]),
         ("image", vec![image]),
@@ -214,6 +231,52 @@ fn recovers_deleted_files_from_hfs_plus() {
 #[test]
 fn recovers_deleted_files_from_apfs() {
     recovers_deleted_files("apfs");
+}
+
+#[test]
+fn a_name_the_destination_rejects_does_not_stop_the_others() {
+    let image = fixtures().join("photo.jpg");
+    let image = image.to_str().unwrap();
+    let size = fs::metadata(image).unwrap().len();
+    let (_ram, folder) = Disk::ram("APFS", "names-");
+    let file = |path: &str, size: u64| {
+        serde_json::json!({
+            "offset": 0, "size": size, "extension": "jpg", "confidence": "high", "path": path,
+        })
+    };
+    let deep = format!("{}/deep.jpg", ["a long folder name"; 60].join("/"));
+    let list = folder.join("list.json");
+    let files = [
+        file("a.jpg", size),
+        // Not a character, as found in damaged records.
+        file("folder/b\u{378}.jpg", size),
+        file(&deep, size),
+        file("too large.jpg", size + 1),
+        file("c.jpg", size),
+    ];
+    fs::write(&list, serde_json::to_vec(&files).unwrap()).unwrap();
+    let out = folder.join("out");
+    let run = tool(&[
+        "recover",
+        image,
+        "--to",
+        out.to_str().unwrap(),
+        "--results",
+        list.to_str().unwrap(),
+    ]);
+    let errors = String::from_utf8_lossy(&run.stderr);
+    assert!(!run.status.success(), "{errors}");
+    assert!(errors.contains("too large.jpg"), "{errors}");
+    assert!(errors.contains("Recovered 4 files"), "{errors}");
+    let mut saved = files_in(&out);
+    saved.sort();
+    assert_eq!(
+        saved,
+        ["a.jpg", "b_.jpg", "c.jpg", "deep.jpg"].map(PathBuf::from)
+    );
+    for name in saved {
+        assert!(fs::read(out.join(name)).unwrap() == fs::read(image).unwrap());
+    }
 }
 
 #[test]

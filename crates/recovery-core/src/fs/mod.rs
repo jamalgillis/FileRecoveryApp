@@ -43,7 +43,7 @@ fn volumes(reader: &mut Reader) -> Result<Vec<(u64, u64)>> {
     reader.set_window(0, total);
     let head = reader.bytes(0, 512)?;
     let mut found = Vec::new();
-    let mut add = |start: u64, len: u64| {
+    let add = |found: &mut Vec<_>, start: u64, len: u64| {
         let end = start.saturating_add(len).min(total);
         if start > 0 && start < end && !found.contains(&(start, end)) {
             found.push((start, end));
@@ -64,52 +64,58 @@ fn volumes(reader: &mut Reader) -> Result<Vec<(u64, u64)>> {
             if entry.iter().take(16).any(|b| *b != 0) {
                 let (first, last) = (le64(&entry, 32), le64(&entry, 40));
                 let sectors = last.saturating_sub(first).saturating_add(1);
-                add(first.saturating_mul(sector), sectors.saturating_mul(sector));
+                let (start, len) = (first.saturating_mul(sector), sectors.saturating_mul(sector));
+                add(&mut found, start, len);
             }
         }
     }
-    // A FAT boot sector ends like a partition table, but starts with a jump.
-    let is_volume = matches!(head.first(), Some(0xeb | 0xe9));
+    // Most boot sectors end like a partition table.
+    let is_volume = matches!(head.get(3..11), Some(b"NTFS    " | b"EXFAT   "))
+        || fat32::layout(&head, total).is_some();
     if found.is_empty() && !is_volume && head.get(510..) == Some(&[0x55, 0xaa]) {
-        let mut add = |start: u64, sectors: u64| {
-            let (start, len) = (start * 512, sectors * 512);
-            let end = start.saturating_add(len).min(total);
-            if start > 0 && start < end {
-                found.push((start, end));
-            }
-        };
-        for i in 0..4 {
-            let entry = &head[446 + i * 16..462 + i * 16];
-            let (kind, first) = (entry[4], u64::from(le32(entry, 8)));
-            if !matches!(kind, 0x05 | 0x0f | 0x85) {
-                if kind != 0 {
-                    add(first, le32(entry, 12).into());
-                }
-                continue;
-            }
-            // An extended partition is a linked list of more tables.
-            let mut table = first;
-            for _ in 0..128 {
-                let sector = reader.bytes(table * 512, 512)?;
-                if sector.get(510..) != Some(&[0x55, 0xaa]) {
-                    break;
-                }
-                if sector[450] != 0 {
-                    add(
-                        table + u64::from(le32(&sector, 454)),
-                        le32(&sector, 458).into(),
-                    );
-                }
-                let next = u64::from(le32(&sector, 470));
-                if next == 0 {
-                    break;
-                }
-                table = first + next;
+        // Sector sizes are unknown here too. What is at the wrong place will
+        // not look like a volume.
+        for sector in [512, 4096] {
+            for (first, sectors) in mbr_partitions(reader, &head, sector)? {
+                add(&mut found, first * sector, sectors * sector);
             }
         }
     }
     if found.is_empty() {
         found.push((0, total));
+    }
+    Ok(found)
+}
+
+/// First sector and length of each partition in a master boot record.
+fn mbr_partitions(reader: &mut Reader, head: &[u8], sector: u64) -> Result<Vec<(u64, u64)>> {
+    let mut found = Vec::new();
+    for i in 0..4 {
+        let entry = &head[446 + i * 16..462 + i * 16];
+        let (kind, first) = (entry[4], u64::from(le32(entry, 8)));
+        if !matches!(kind, 0x05 | 0x0f | 0x85) {
+            if kind != 0 {
+                found.push((first, le32(entry, 12).into()));
+            }
+            continue;
+        }
+        // An extended partition is a linked list of more tables.
+        let mut table = first;
+        for _ in 0..128 {
+            let data = reader.bytes(table * sector, 512)?;
+            if data.get(510..) != Some(&[0x55, 0xaa]) {
+                break;
+            }
+            if data[450] != 0 {
+                let start = table + u64::from(le32(&data, 454));
+                found.push((start, le32(&data, 458).into()));
+            }
+            let next = u64::from(le32(&data, 470));
+            if next == 0 {
+                break;
+            }
+            table = first + next;
+        }
     }
     Ok(found)
 }
@@ -177,7 +183,8 @@ impl Volume<'_, '_> {
         let mut confidence = file.confidence;
         for piece in &file.pieces {
             let len = piece.len.min(file.size - covered);
-            if len == 0 {
+            // Damaged records can claim holes of any size.
+            if len == 0 || covered + len > self.len() {
                 break;
             }
             if piece
@@ -292,6 +299,37 @@ fn path_to<K: Copy + Eq + std::hash::Hash>(
     }
     path.reverse();
     path
+}
+
+/// Folders still to be read. Moving or renaming a folder leaves a deleted entry
+/// for the same data, so those only get their turn when every folder that still
+/// exists has been read.
+struct FolderQueue<T> {
+    live: Vec<T>,
+    deleted: Vec<T>,
+}
+
+impl<T> FolderQueue<T> {
+    fn new(root: T) -> Self {
+        Self {
+            live: vec![root],
+            deleted: vec![],
+        }
+    }
+
+    fn push(&mut self, folder: T, deleted: bool) {
+        if deleted {
+            self.deleted.push(folder);
+        } else {
+            self.live.push(folder);
+        }
+    }
+
+    /// The next folder, and whether it is deleted.
+    fn pop(&mut self) -> Option<(T, bool)> {
+        let live = self.live.pop().map(|f| (f, false));
+        live.or_else(|| self.deleted.pop().map(|f| (f, true)))
+    }
 }
 
 /// Folder names by ID, for [`path_to`].

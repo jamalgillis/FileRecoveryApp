@@ -43,6 +43,7 @@ recovery recover /Volumes/Backup/card.img --to ~/Recovered --type jpg,mov --min-
 - `scan --json > list.json` saves the results; `recover --results list.json` uses them instead of scanning again.
 - Unreadable sectors become zeros in the image and are listed in `<image>.bad-sectors.txt`.
 - Ctrl-C stops cleanly. An interrupted image is left behind, incomplete.
+- A file is called `<name>.partial` until all of it has been copied. One that cannot be saved is reported, and the rest still are.
 - Existing files are never overwritten; a number is added to the name instead.
 
 A scan works in two steps:
@@ -53,7 +54,7 @@ A scan works in two steps:
    | --- | --- |
    | exFAT | Everything, including files in several pieces |
    | NTFS | Everything, except compressed and encrypted files |
-   | FAT32 | Short names lose their first letter, shown as `_`. Files in several pieces are pieced together by guessing |
+   | FAT32 | Short names lose their first letter, shown as `_`. Files in several pieces are pieced together by guessing. Files that Windows deleted beyond the first 65,536 clusters are only found by content |
    | HFS+, APFS | Best effort: only files whose old records were not yet overwritten. Encrypted APFS volumes are skipped |
 
 2. **By content**, for files the filesystem has forgotten: JPEG, PNG, GIF, PDF, ZIP, DOCX, XLSX, PPTX, MP4, MOV, M4A and MP3. A file already found in step 1 is not listed twice.

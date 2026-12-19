@@ -14,7 +14,10 @@ const FIRST_USER_ID: u64 = 16;
 
 const TYPE_ROOT: u32 = 2;
 const TYPE_NODE: u32 = 3;
+const SUBTYPE_OBJECT_MAP: u32 = 11;
 const SUBTYPE_FILES: u32 = 14;
+/// Set in the type of an object whose ID is its block number.
+const PHYSICAL: u32 = 0x4000_0000;
 
 const NODE_HEADER: usize = 56;
 const TREE_INFO: usize = 40;
@@ -35,7 +38,11 @@ pub(super) fn deleted_files(
         return Ok(vec![]);
     };
 
-    let mut old = Old::default();
+    // File IDs repeat between volumes that share a container, so every leaf has
+    // to be matched to its volume.
+    let mut old: Vec<Old> = live.volumes.iter().map(|_| Old::default()).collect();
+    let mut owners = Owners::new(&live.volumes);
+    let mut unmatched = Vec::new();
     let total = volume.len();
     let mut pos = 0;
     while pos + block <= total {
@@ -48,63 +55,58 @@ pub(super) fn deleted_files(
         }
         let mut kind = [0; 8];
         volume.reader.read(pos + 24, &mut kind)?;
-        let (kind, subtype) = (le32(&kind, 0) & 0xffff, le32(&kind, 4));
-        if matches!(kind, TYPE_ROOT | TYPE_NODE) && subtype == SUBTYPE_FILES {
+        let (kind, subtype) = (le32(&kind, 0), le32(&kind, 4));
+        if matches!(kind & 0xffff, TYPE_ROOT | TYPE_NODE)
+            && matches!(subtype, SUBTYPE_FILES | SUBTYPE_OBJECT_MAP)
+        {
             let node = volume.bytes(pos, block)?;
             if is_intact(&node) && is_leaf(&node) {
-                old.add(&node, block);
+                if subtype == SUBTYPE_OBJECT_MAP {
+                    owners.learn(entries(&node).map(|(key, _)| le64(key, 0)).collect());
+                } else {
+                    match owners.of(&node) {
+                        Some(i) => old[i].add(&node, block),
+                        None => unmatched.push(pos),
+                    }
+                }
             }
         }
         pos += block;
     }
+    // Maps found later can tell whose the others were.
+    owners.finish();
+    let mut orphans = Old::default();
+    for pos in unmatched {
+        control.cancel.check()?;
+        let node = volume.bytes(pos, block)?;
+        match owners.of(&node) {
+            Some(i) => old[i].add(&node, block),
+            None => orphans.add(&node, block),
+        }
+    }
 
     let mut found = Vec::new();
-    for (id, (_, inode)) in &old.inodes {
-        if inode.is_folder
-            || inode.size == 0
-            || *id < FIRST_USER_ID
-            || live.ids.contains(id)
-            || inode.name.is_empty()
-        {
-            continue;
-        }
-        let mut confidence = Confidence::Medium;
-        let mut pieces = Vec::new();
-        let mut covered = 0;
-        for (at, (_, piece)) in old.extents.get(&inode.data).into_iter().flatten() {
-            // Pieces of different versions can overlap or leave gaps.
-            if *at != covered {
-                confidence = Confidence::Low;
-                if *at < covered {
-                    continue;
-                }
-                break;
-            }
-            if live.overlaps(piece) {
-                confidence = Confidence::Low;
-            }
-            covered = covered.saturating_add(piece.len);
-            pieces.push(*piece);
-        }
-        let path = path_to(
-            inode.name.clone(),
-            inode.parent,
-            |p| p == ROOT_FOLDER,
-            |p| {
-                let old = || old.inodes.get(&p).map(|(_, inode)| inode);
-                let folder = live.folders.get(&p).or_else(old)?;
-                Some((folder.name.clone(), folder.parent))
-            },
+    for (old, current) in old.iter().zip(&live.volumes) {
+        let is_live = |id| current.ids.contains(&id);
+        old.deleted_files(
+            volume,
+            &live,
+            current,
+            is_live,
+            Confidence::Medium,
+            &mut found,
         );
-        found.extend(volume.found(Deleted {
-            path,
-            size: inode.size,
-            created: Some(inode.created),
-            modified: Some(inode.modified),
-            pieces,
-            confidence,
-        }));
     }
+    let is_live = |id| live.volumes.iter().any(|v| v.ids.contains(&id));
+    let nothing = LiveVolume::default();
+    orphans.deleted_files(
+        volume,
+        &live,
+        &nothing,
+        is_live,
+        Confidence::Low,
+        &mut found,
+    );
     found.sort_by_key(|f| f.offset);
     Ok(found)
 }
@@ -121,9 +123,17 @@ struct Inode {
 }
 
 #[derive(Default)]
-struct Live {
+struct LiveVolume {
+    /// Virtual IDs of its metadata, which are unique in the container.
+    objects: Vec<u64>,
+    /// IDs of its files and folders, which are not.
     ids: HashSet<u64>,
     folders: HashMap<u64, Inode>,
+}
+
+#[derive(Default)]
+struct Live {
+    volumes: Vec<LiveVolume>,
     /// End of each piece in use, by start.
     used: BTreeMap<u64, u64>,
 }
@@ -138,6 +148,65 @@ impl Live {
     }
 }
 
+/// Which volume each metadata object belongs to.
+struct Owners {
+    volumes: usize,
+    by_object: HashMap<u64, usize>,
+    /// Contents of old object map nodes without a known object. A node only
+    /// maps objects of one volume.
+    unknown: Vec<Vec<u64>>,
+}
+
+impl Owners {
+    fn new(volumes: &[LiveVolume]) -> Self {
+        let objects = volumes.iter().enumerate();
+        Self {
+            volumes: volumes.len(),
+            by_object: objects
+                .flat_map(|(i, v)| v.objects.iter().map(move |id| (*id, i)))
+                .collect(),
+            unknown: Vec::new(),
+        }
+    }
+
+    fn of(&self, node: &[u8]) -> Option<usize> {
+        if self.volumes == 1 {
+            return Some(0);
+        }
+        let physical = le32(node, 24) & PHYSICAL != 0;
+        let owner = self.by_object.get(&le64(node, 8)).copied();
+        owner.filter(|_| !physical)
+    }
+
+    fn learn(&mut self, objects: Vec<u64>) -> bool {
+        if self.volumes == 1 {
+            return false;
+        }
+        let Some(owner) = objects
+            .iter()
+            .find_map(|id| self.by_object.get(id).copied())
+        else {
+            self.unknown.push(objects);
+            return false;
+        };
+        for id in objects {
+            self.by_object.entry(id).or_insert(owner);
+        }
+        true
+    }
+
+    /// Goes over the unknown nodes until nothing more can be learned.
+    fn finish(&mut self) {
+        let mut learned = true;
+        while learned {
+            learned = false;
+            for objects in std::mem::take(&mut self.unknown) {
+                learned |= self.learn(objects);
+            }
+        }
+    }
+}
+
 /// Everything found in old leaf nodes, with the transaction it is from.
 #[derive(Default)]
 struct Old {
@@ -146,6 +215,64 @@ struct Old {
 }
 
 impl Old {
+    /// Adds the files that are not live any more to `found`.
+    fn deleted_files(
+        &self,
+        volume: &Volume,
+        live: &Live,
+        current: &LiveVolume,
+        is_live: impl Fn(u64) -> bool,
+        best: Confidence,
+        found: &mut Vec<FoundFile>,
+    ) {
+        for (id, (_, inode)) in &self.inodes {
+            if inode.is_folder
+                || inode.size == 0
+                || *id < FIRST_USER_ID
+                || is_live(*id)
+                || inode.name.is_empty()
+            {
+                continue;
+            }
+            let mut confidence = best;
+            let mut pieces = Vec::new();
+            let mut covered = 0;
+            for (at, (_, piece)) in self.extents.get(&inode.data).into_iter().flatten() {
+                // Pieces of different versions can overlap or leave gaps.
+                if *at != covered {
+                    confidence = Confidence::Low;
+                    if *at < covered {
+                        continue;
+                    }
+                    break;
+                }
+                if live.overlaps(piece) {
+                    confidence = Confidence::Low;
+                }
+                covered = covered.saturating_add(piece.len);
+                pieces.push(*piece);
+            }
+            let path = path_to(
+                inode.name.clone(),
+                inode.parent,
+                |p| p == ROOT_FOLDER,
+                |p| {
+                    let old = || self.inodes.get(&p).map(|(_, inode)| inode);
+                    let folder = current.folders.get(&p).or_else(old)?;
+                    Some((folder.name.clone(), folder.parent))
+                },
+            );
+            found.extend(volume.found(Deleted {
+                path,
+                size: inode.size,
+                created: Some(inode.created),
+                modified: Some(inode.modified),
+                pieces,
+                confidence,
+            }));
+        }
+    }
+
     fn add(&mut self, node: &[u8], block: u64) {
         let xid = le64(node, 16);
         for (key, value) in entries(node) {
@@ -209,8 +336,12 @@ fn live_files(volume: &mut Volume, head: &[u8], block: u64) -> Result<Option<Liv
         let Some(map) = object_map(volume, le64(&superblock, 128), block)? else {
             return Ok(None);
         };
+        let mut current = LiveVolume {
+            objects: map.keys().copied().collect(),
+            ..LiveVolume::default()
+        };
         // Sealed system volumes store this tree by block.
-        let physical = le32(&superblock, 116) & 0x4000_0000 != 0;
+        let physical = le32(&superblock, 116) & PHYSICAL != 0;
         let root = le64(&superblock, 136);
         let whole = walk(
             volume,
@@ -225,9 +356,9 @@ fn live_files(volume: &mut Volume, head: &[u8], block: u64) -> Result<Option<Liv
             },
             &mut |key, value| match parse(key, value, block) {
                 Some(Record::Inode(id, inode)) => {
-                    live.ids.insert(id);
+                    current.ids.insert(id);
                     if inode.is_folder {
-                        live.folders.insert(id, inode);
+                        current.folders.insert(id, inode);
                     }
                 }
                 Some(Record::Extent(_, _, piece)) => {
@@ -242,6 +373,7 @@ fn live_files(volume: &mut Volume, head: &[u8], block: u64) -> Result<Option<Liv
         if !whole {
             return Ok(None);
         }
+        live.volumes.push(current);
     }
     Ok(Some(live))
 }

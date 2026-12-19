@@ -1,13 +1,14 @@
 use std::{
+    ffi::CString,
     fs::{self, File, FileTimes, OpenOptions},
     io::{self, Write},
-    os::{darwin::fs::FileTimesExt, unix::fs::MetadataExt},
+    os::{darwin::fs::FileTimesExt, unix::ffi::OsStrExt, unix::fs::MetadataExt},
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
 
 use crate::{
-    BlockSource, Control, Error, FileSource, FoundFile, Progress, Result,
+    BlockSource, CancelToken, Control, Error, FileSource, FoundFile, Progress, Result,
     ensure_destination_allowed, found::Contents, source::read_tolerant,
 };
 
@@ -20,16 +21,29 @@ pub struct RecoveredFile {
     pub unreadable: u64,
 }
 
+#[derive(Debug)]
+pub struct FailedFile {
+    pub name: String,
+    pub error: Error,
+}
+
 #[derive(Debug, Default)]
 pub struct RecoverReport {
     pub files: Vec<RecoveredFile>,
     pub bytes: u64,
+    /// Files that could not be saved, although the ones after them were tried.
+    pub failed: Vec<FailedFile>,
+    /// Why the remaining files were not tried, such as a full disk.
+    pub stopped: Option<Error>,
 }
 
 /// Copies each found file into `folder`, which must be on another volume than
 /// the source. Files whose path is known go into matching subfolders and get
 /// their dates back. Existing files are never overwritten: a number is added to
 /// the name instead.
+///
+/// Fails only if nothing was tried. Otherwise the report says what was saved,
+/// even after cancellation.
 pub fn recover(
     source: &FileSource,
     found: &[FoundFile],
@@ -41,42 +55,138 @@ pub fn recover(
 
     let total = found.iter().map(|f| f.size).fold(0, u64::saturating_add);
     let mut report = RecoverReport::default();
+    let mut before = 0u64;
     for file in found {
-        let mut parent = folder.to_owned();
-        let path = file.path.as_deref().unwrap_or_default();
-        let (folders, _) = path.rsplit_once('/').unwrap_or_default();
-        for name in folders.split('/').filter(|n| !n.is_empty()) {
-            parent = subfolder(source, &parent, name)?;
-        }
-        let (path, mut out) = create_file(&parent, &file.file_name())?;
-        let context = format!("cannot write {}", path.display());
-        let mut base = report.bytes;
-        let copied = copy_contents(
+        let mut done = before;
+        let result = save(
             source,
             file,
-            &mut out,
-            &context,
+            folder,
             &mut |n| {
-                base += n;
-                (control.on_progress)(Progress { done: base, total });
+                done += n;
+                (control.on_progress)(Progress { done, total });
             },
             &control.cancel,
         );
-        match copied {
-            Ok(unreadable) => {
-                // Dates are a bonus; some filesystems refuse odd ones.
-                let _ = out.set_times(times(file));
-                report.files.push(RecoveredFile { path, unreadable });
+        before = before.saturating_add(file.size);
+        match result {
+            Ok(saved) => {
+                report.files.push(saved);
+                report.bytes += file.size;
             }
-            Err(e) => {
-                // Do not leave a truncated file that looks recovered.
-                let _ = fs::remove_file(&path);
-                return Err(e);
+            Err(error) if concerns_one_file(&error) => report.failed.push(FailedFile {
+                name: file.file_name(),
+                error,
+            }),
+            Err(error) => {
+                report.stopped = Some(error);
+                break;
             }
         }
-        report.bytes = base;
     }
     Ok(report)
+}
+
+/// Whether other files can still be saved after this error.
+fn concerns_one_file(error: &Error) -> bool {
+    matches!(error, Error::Io { source, .. } if is_rejected_name(source)
+        || source.kind() == io::ErrorKind::FileTooLarge)
+}
+
+/// Damaged records hold names that some filesystems do not accept.
+fn is_rejected_name(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EILSEQ | libc::EINVAL | libc::ENAMETOOLONG)
+    ) || error.kind() == io::ErrorKind::InvalidInput
+}
+
+fn save(
+    source: &FileSource,
+    file: &FoundFile,
+    folder: &Path,
+    copied: &mut dyn FnMut(u64),
+    cancel: &CancelToken,
+) -> Result<RecoveredFile> {
+    cancel.check()?;
+    let contents = Contents::new(source, file).ok_or_else(|| {
+        Error::io(format!("{} does not fit in the source", file.file_name()))(
+            io::ErrorKind::InvalidInput.into(),
+        )
+    })?;
+    let mut name = file.file_name();
+    // Under a name of its own until it is whole, in case we are interrupted.
+    let (parent, partial, mut out) = match create_in_place(source, file, folder) {
+        Err(Error::Io { source, .. }) if is_rejected_name(&source) => {
+            name = name.replace(|c: char| !c.is_ascii(), "_");
+            let (partial, out) = create_file(folder, &partial_name(&name))?;
+            (folder.to_owned(), partial, out)
+        }
+        result => result?,
+    };
+    let saved = copy_contents(&contents, &partial, &mut out, copied, cancel).and_then(|bad| {
+        // Dates are a bonus; some filesystems refuse odd ones.
+        let _ = out.set_times(times(file));
+        let path = rename(&partial, &parent, &name)?;
+        Ok(RecoveredFile {
+            path,
+            unreadable: bad,
+        })
+    });
+    if saved.is_err() {
+        let _ = fs::remove_file(&partial);
+    }
+    saved
+}
+
+/// Creates the folders `file` was in, and an unfinished file in the last one.
+fn create_in_place(
+    source: &FileSource,
+    file: &FoundFile,
+    folder: &Path,
+) -> Result<(PathBuf, PathBuf, File)> {
+    let mut parent = folder.to_owned();
+    let path = file.path.as_deref().unwrap_or_default();
+    let (folders, _) = path.rsplit_once('/').unwrap_or_default();
+    for name in folders.split('/').filter(|n| !n.is_empty()) {
+        parent = subfolder(source, &parent, name)?;
+    }
+    let (partial, out) = create_file(&parent, &partial_name(&file.file_name()))?;
+    Ok((parent, partial, out))
+}
+
+fn partial_name(name: &str) -> String {
+    format!("{name}.partial")
+}
+
+/// Gives a finished file its name, or a numbered one if that is taken.
+fn rename(partial: &Path, parent: &Path, name: &str) -> Result<PathBuf> {
+    let c_path = |p: &Path| CString::new(p.as_os_str().as_bytes()).expect("paths have no NUL");
+    let from = c_path(partial);
+    for path in candidates(parent, name) {
+        let to = c_path(&path);
+        // SAFETY: both are valid C strings.
+        let renamed =
+            unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } == 0;
+        let error = io::Error::last_os_error();
+        let result = if renamed {
+            Ok(())
+        } else if error.raw_os_error() == Some(libc::ENOTSUP) {
+            // Not all filesystems can check and rename in one step.
+            match path.symlink_metadata() {
+                Ok(_) => continue,
+                Err(_) => fs::rename(partial, &path),
+            }
+        } else {
+            Err(error)
+        };
+        match result {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(Error::io(format!("cannot write {}", path.display()))(e)),
+        }
+    }
+    unreachable!("candidates never end")
 }
 
 /// A folder called `name` in `parent`, created if needed. A link there must not
@@ -156,26 +266,22 @@ fn times(file: &FoundFile) -> FileTimes {
     times
 }
 
+/// Returns how many bytes could not be read.
 fn copy_contents(
-    source: &dyn BlockSource,
-    file: &FoundFile,
-    out: &mut dyn Write,
-    context: &str,
+    contents: &Contents,
+    path: &Path,
+    out: &mut File,
     copied: &mut dyn FnMut(u64),
-    cancel: &crate::CancelToken,
+    cancel: &CancelToken,
 ) -> Result<u64> {
-    let contents = Contents::new(source, file).ok_or_else(|| {
-        Error::io(format!("{} does not fit in the source", file.file_name()))(
-            io::ErrorKind::InvalidInput.into(),
-        )
-    })?;
     let mut bad = Vec::new();
     let mut buf = vec![0; CHUNK];
     let mut pos = 0;
-    while pos < file.size {
-        let n = (file.size - pos).min(CHUNK as u64) as usize;
-        read_tolerant(&contents, &mut buf[..n], pos, cancel, &mut bad)?;
-        out.write_all(&buf[..n]).map_err(Error::io(context))?;
+    while pos < contents.len() {
+        let n = (contents.len() - pos).min(CHUNK as u64) as usize;
+        read_tolerant(contents, &mut buf[..n], pos, cancel, &mut bad)?;
+        out.write_all(&buf[..n])
+            .map_err(Error::io(format!("cannot write {}", path.display())))?;
         pos += n as u64;
         copied(n as u64);
     }
