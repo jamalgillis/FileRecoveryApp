@@ -6,3 +6,6 @@ publish.workspace = true
 
 [dependencies]
 gpui-macos.workspace = true
+# The version GPUI uses, whose image type it shares.
+image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
+recovery-core = { version = "0.1.0", path = "../recovery-core" }

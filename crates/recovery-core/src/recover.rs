@@ -50,6 +50,11 @@ pub fn recover(
     folder: &Path,
     control: &mut Control,
 ) -> Result<RecoverReport> {
+    if !source.is_connected() {
+        let reason = io::Error::other("it was unplugged; scan it again");
+        let context = format!("cannot read {}", source.path().display());
+        return Err(Error::io(context)(reason));
+    }
     ensure_destination_allowed(source, folder)?;
     fs::create_dir_all(folder).map_err(Error::io(format!("cannot create {}", folder.display())))?;
 

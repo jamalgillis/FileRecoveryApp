@@ -2,13 +2,13 @@
 
 A macOS app that finds and recovers deleted files from internal and external drives.
 
-**Status:** Phases 1 and 2 of [docs/PLAN.md](docs/PLAN.md) are done: a command line tool that finds deleted files through the filesystem, with their names and folders, and by their content. Next up is Phase 3, the app.
+**Status:** Phases 1 to 3 of [docs/PLAN.md](docs/PLAN.md) are done: the engine, a command line tool, and the app. Next up is Phase 4, signing and packaging.
 
 ## Layout
 
 - `crates/recovery-core`: all recovery logic, with no UI dependencies
 - `crates/recovery-cli`: thin command line tool over the core (`image`, `scan`, `recover`)
-- `crates/recovery-app`: GPUI app, currently an empty window
+- `crates/recovery-app`: the app, built with GPUI
 
 ## Build
 
@@ -24,7 +24,23 @@ cargo run -p recovery-app    # GUI; the first build is slow
 
 ## Usage
 
-Stop using the drive as soon as you notice the loss; anything written to it can overwrite deleted files. Find its name with `diskutil list`, then:
+Stop using the drive as soon as you notice the loss; anything written to it can overwrite deleted files.
+
+### App
+
+```sh
+cargo run --release -p recovery-app
+```
+
+Choose a drive, or open an image, and press Scan. Files appear as they are found; filter them by type, search, and select one to preview it. Tick the ones you want and press Recover, then choose a folder on another drive.
+
+macOS asks for an administrator's password before the app can read a drive. The app itself never gets those rights: Apple's `authopen` opens the drive read-only and hands it over. This replaces the privileged helper in the plan, which needs a Developer ID to run.
+
+The app cannot copy a drive to an image yet; use the command line for that.
+
+### Command line
+
+Find the drive's name with `diskutil list`, then:
 
 ```sh
 cargo build --release
