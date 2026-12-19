@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use crate::{
-    BadRange, BlockSource, Confidence, Control, FoundFile, Result, Signature,
+    BadRange, BlockSource, Confidence, Control, FoundFile, Progress, Result, Signature,
     carve::{self, Reader},
     found::Contents,
     fs,
@@ -29,7 +29,22 @@ pub fn scan(
     let mut files: Vec<FoundFile> = Vec::new();
     // The same data can have several old names, after a rename for example.
     let mut seen: HashMap<(u64, u64), usize> = HashMap::new();
-    for mut file in fs::deleted_files(&mut reader, control)? {
+    // Some filesystems need a pass over the whole source of their own.
+    let mut passes = 1;
+    let deleted = fs::deleted_files(
+        &mut reader,
+        &mut Control {
+            cancel: control.cancel.clone(),
+            on_progress: &mut |Progress { done, total }| {
+                passes = 2;
+                (control.on_progress)(Progress {
+                    done,
+                    total: total * 2,
+                });
+            },
+        },
+    )?;
+    for mut file in deleted {
         file.confidence = check_contents(source, &file, signatures, control)?;
         match seen.get(&(file.offset, file.size)) {
             Some(&i) => {
@@ -45,7 +60,16 @@ pub fn scan(
         }
     }
     files.iter().for_each(&mut *on_found);
-    carve::carve(&mut reader, signatures, &mut files, on_found, control)?;
+    let mut control = Control {
+        cancel: control.cancel.clone(),
+        on_progress: &mut |Progress { done, total }| {
+            (control.on_progress)(Progress {
+                done: total * (passes - 1) + done,
+                total: total * passes,
+            });
+        },
+    };
+    carve::carve(&mut reader, signatures, &mut files, on_found, &mut control)?;
     Ok(ScanReport {
         files,
         bad: reader.into_bad_ranges(),

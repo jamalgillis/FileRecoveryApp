@@ -42,8 +42,8 @@ pub(super) fn deleted_files(
         if pos.is_multiple_of(4 << 20) {
             control.cancel.check()?;
             (control.on_progress)(Progress {
-                done: pos,
-                total: total * 2,
+                done: volume.start + pos,
+                total: volume.reader.source_len(),
             });
         }
         let mut kind = [0; 8];
