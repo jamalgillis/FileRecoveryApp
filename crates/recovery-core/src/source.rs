@@ -1,0 +1,208 @@
+use std::{
+    fs::File,
+    io,
+    os::{
+        fd::AsRawFd,
+        unix::fs::{FileExt, FileTypeExt, MetadataExt},
+    },
+    path::{Path, PathBuf},
+};
+
+use crate::{Error, Result};
+
+/// Read-only random access to a device or image. There is deliberately no way
+/// to write through this trait.
+pub trait BlockSource {
+    /// Size in bytes.
+    fn len(&self) -> u64;
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Smallest unit that can fail independently.
+    fn sector_size(&self) -> u32;
+
+    /// Fills `buf` from `offset`. Any offset and length inside the source works.
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()>;
+}
+
+/// A raw disk device or a disk image file, opened read-only.
+pub struct FileSource {
+    file: File,
+    path: PathBuf,
+    len: u64,
+    sector_size: u32,
+    is_device: bool,
+}
+
+// From <sys/disk.h>: _IOR('d', 24, uint32_t) and _IOR('d', 25, uint64_t).
+const DKIOCGETBLOCKSIZE: libc::c_ulong = 0x4004_6418;
+const DKIOCGETBLOCKCOUNT: libc::c_ulong = 0x4008_6419;
+
+impl FileSource {
+    /// `/dev/diskN` is opened through its unbuffered `/dev/rdiskN` twin.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let context = || format!("cannot open {}", path.display());
+        let mut path = path.canonicalize().map_err(Error::io(context()))?;
+        if let Some(name) = path.to_str().and_then(|p| p.strip_prefix("/dev/disk")) {
+            path = PathBuf::from(format!("/dev/rdisk{name}"));
+        }
+
+        // Check the type first: opening a FIFO would block.
+        let kind = path.metadata().map_err(Error::io(context()))?.file_type();
+        let is_device = kind.is_char_device() || kind.is_block_device();
+        if !is_device && !kind.is_file() {
+            return Err(Error::UnsupportedSource(path));
+        }
+
+        let file = File::open(&path).map_err(Error::io(context()))?;
+        let (len, sector_size) = if is_device {
+            let (mut size, mut count) = (0u32, 0u64);
+            // SAFETY: both requests write one integer of exactly the type passed.
+            let ok = unsafe {
+                libc::ioctl(file.as_raw_fd(), DKIOCGETBLOCKSIZE, &mut size) == 0
+                    && libc::ioctl(file.as_raw_fd(), DKIOCGETBLOCKCOUNT, &mut count) == 0
+            };
+            if !ok || size == 0 {
+                return Err(Error::UnsupportedSource(path));
+            }
+            (count * u64::from(size), size)
+        } else {
+            (file.metadata().map_err(Error::io(context()))?.size(), 512)
+        };
+        Ok(Self {
+            file,
+            path,
+            len,
+            sector_size,
+            is_device,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn is_device(&self) -> bool {
+        self.is_device
+    }
+}
+
+impl BlockSource for FileSource {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn sector_size(&self) -> u32 {
+        self.sector_size
+    }
+
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        let sector = u64::from(self.sector_size);
+        let end = offset + buf.len() as u64;
+        if !self.is_device || (offset.is_multiple_of(sector) && end.is_multiple_of(sector)) {
+            return self.file.read_exact_at(buf, offset);
+        }
+        // Raw devices only accept whole sectors.
+        let start = offset - offset % sector;
+        let mut whole = vec![0; (end.next_multiple_of(sector) - start) as usize];
+        self.file.read_exact_at(&mut whole, start)?;
+        let skip = (offset - start) as usize;
+        buf.copy_from_slice(&whole[skip..skip + buf.len()]);
+        Ok(())
+    }
+}
+
+/// A span that could not be read; its bytes were replaced with zeros.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BadRange {
+    pub offset: u64,
+    pub len: u64,
+}
+
+/// Reads `buf`, halving the request around media errors until only the
+/// unreadable sectors are left. Those are zeroed and added to `bad`. Any other
+/// error, such as the device being unplugged, is returned.
+pub(crate) fn read_tolerant(
+    source: &dyn BlockSource,
+    buf: &mut [u8],
+    offset: u64,
+    cancel: &crate::CancelToken,
+    bad: &mut Vec<BadRange>,
+) -> Result<()> {
+    cancel.check()?;
+    match source.read_exact_at(buf, offset) {
+        Ok(()) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(libc::EIO) => {
+            let sector = u64::from(source.sector_size());
+            let end = offset + buf.len() as u64;
+            let middle = (offset + buf.len() as u64 / 2).next_multiple_of(sector);
+            // Split on a sector boundary while one falls inside the range.
+            let split = if middle < end {
+                middle
+            } else {
+                (offset + 1).next_multiple_of(sector)
+            };
+            if split < end {
+                let (left, right) = buf.split_at_mut((split - offset) as usize);
+                read_tolerant(source, left, offset, cancel, bad)?;
+                return read_tolerant(source, right, split, cancel, bad);
+            }
+            buf.fill(0);
+            match bad.last_mut() {
+                Some(last) if last.offset + last.len == offset => last.len += buf.len() as u64,
+                _ => bad.push(BadRange {
+                    offset,
+                    len: buf.len() as u64,
+                }),
+            }
+            Ok(())
+        }
+        Err(e) => Err(Error::io(format!("read failed at byte {offset}"))(e)),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    /// In-memory source with sectors that fail like damaged media.
+    pub struct MemSource {
+        pub data: Vec<u8>,
+        pub bad_sectors: Vec<u64>,
+        pub errno: i32,
+    }
+
+    impl MemSource {
+        pub fn new(data: Vec<u8>) -> Self {
+            Self {
+                data,
+                bad_sectors: vec![],
+                errno: libc::EIO,
+            }
+        }
+    }
+
+    impl BlockSource for MemSource {
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+        fn sector_size(&self) -> u32 {
+            512
+        }
+        fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+            let end = offset + buf.len() as u64;
+            if self
+                .bad_sectors
+                .iter()
+                .any(|s| s * 512 < end && offset < (s + 1) * 512)
+            {
+                return Err(io::Error::from_raw_os_error(self.errno));
+            }
+            buf.copy_from_slice(&self.data[offset as usize..end as usize]);
+            Ok(())
+        }
+    }
+}
