@@ -81,7 +81,7 @@ Confidence is **high** when a file's structure was followed from start to end or
 
 These apply to files found by content:
 
-- Files that are still there are found too; content alone cannot tell them from deleted ones.
+- Files that still exist are found too. They are left out when the filesystem shows their place is in use; `--existing`, or the checkbox at the bottom of the app, lists them. If the filesystem is too damaged to tell, they are listed like the others.
 - Names, folders and dates are lost. Files are named after their position on the disk.
 - A file stored in several pieces comes back damaged or not at all.
 

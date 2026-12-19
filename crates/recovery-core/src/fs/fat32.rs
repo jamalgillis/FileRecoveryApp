@@ -18,8 +18,7 @@ pub(super) fn deleted_files(volume: &mut Volume, boot: &[u8]) -> Result<Vec<Foun
     let Some((clusters, root)) = layout(boot, volume.len()) else {
         return Ok(vec![]);
     };
-    let in_use =
-        |volume: &mut Volume, cluster| Ok(clusters.fat_entry(volume, cluster)? & IN_USE_MASK != 0);
+    let in_use = |volume: &mut Volume, cluster| in_use(&clusters, volume, cluster);
 
     let mut files: Vec<Deleted> = Vec::new();
     // Windows erases the upper half of a deleted entry's cluster number; macOS
@@ -123,7 +122,12 @@ pub(super) fn deleted_files(volume: &mut Volume, boot: &[u8]) -> Result<Vec<Foun
             .first()
             .is_some_and(|p| !live.contains(&(p.pos, f.size)))
     });
+    volume.used = Some(UsedMap::Fat(clusters));
     Ok(files.into_iter().filter_map(|f| volume.found(f)).collect())
+}
+
+pub(super) fn in_use(clusters: &Clusters, volume: &mut Volume, cluster: u64) -> Result<bool> {
+    Ok(clusters.contains(cluster) && clusters.fat_entry(volume, cluster)? & IN_USE_MASK != 0)
 }
 
 /// The clusters and the root folder's first one, if this is FAT32.

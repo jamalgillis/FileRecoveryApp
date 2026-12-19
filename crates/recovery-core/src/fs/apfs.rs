@@ -108,6 +108,7 @@ pub(super) fn deleted_files(
         &mut found,
     );
     found.sort_by_key(|f| f.offset);
+    volume.used = Some(UsedMap::Pieces(live.used));
     Ok(found)
 }
 

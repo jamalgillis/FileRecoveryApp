@@ -10,18 +10,26 @@ mod fat32;
 mod hfs;
 mod ntfs;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::{Confidence, Control, Extent, FoundFile, Result, carve::Reader};
 
-/// Deleted files from every volume in the source. Leaves the reader's window
-/// changed.
-pub(crate) fn deleted_files(reader: &mut Reader, control: &mut Control) -> Result<Vec<FoundFile>> {
+/// Deleted files from every volume in the source, and where those volumes keep
+/// the files that still exist. Leaves the reader's window changed.
+pub(crate) fn deleted_files(
+    reader: &mut Reader,
+    control: &mut Control,
+) -> Result<(Vec<FoundFile>, Vec<UsedSpace>)> {
     let mut files = Vec::new();
+    let mut used = Vec::new();
     for (start, end) in volumes(reader)? {
         reader.set_window(start, end);
         let head = reader.bytes(0, 4096)?;
-        let mut volume = Volume { reader, start };
+        let mut volume = Volume {
+            reader,
+            start,
+            used: None,
+        };
         files.extend(if head.get(3..11) == Some(b"NTFS    ") {
             ntfs::deleted_files(&mut volume, &head)?
         } else if head.get(3..11) == Some(b"EXFAT   ") {
@@ -33,8 +41,68 @@ pub(crate) fn deleted_files(reader: &mut Reader, control: &mut Control) -> Resul
         } else {
             fat32::deleted_files(&mut volume, &head)?
         });
+        if let Some(map) = volume.used {
+            used.push(UsedSpace { start, end, map });
+        }
     }
-    Ok(files)
+    Ok((files, used))
+}
+
+/// Which parts of a volume belong to something that still exists.
+pub(crate) struct UsedSpace {
+    start: u64,
+    end: u64,
+    map: UsedMap,
+}
+
+/// Positions are relative to the volume.
+enum UsedMap {
+    /// One bit for each `unit` bytes from `first` on.
+    Bits {
+        pieces: Vec<Piece>,
+        first: u64,
+        unit: u64,
+        msb_first: bool,
+    },
+    Fat(Clusters),
+    /// End of each used piece, by start.
+    Pieces(BTreeMap<u64, u64>),
+}
+
+impl UsedSpace {
+    /// Whether the byte at `offset` in the source is in use. Leaves the
+    /// reader's window changed.
+    pub fn contains(&self, reader: &mut Reader, offset: u64) -> Result<bool> {
+        if !(self.start..self.end).contains(&offset) {
+            return Ok(false);
+        }
+        reader.set_window(self.start, self.end);
+        let mut volume = Volume {
+            reader,
+            start: self.start,
+            used: None,
+        };
+        let pos = offset - self.start;
+        match &self.map {
+            UsedMap::Bits {
+                pieces,
+                first,
+                unit,
+                msb_first,
+            } => match pos.checked_sub(*first) {
+                Some(pos) => volume.bit(pieces, pos / unit, *msb_first),
+                None => Ok(false),
+            },
+            UsedMap::Fat(clusters) => match pos.checked_sub(clusters.heap) {
+                Some(pos) => fat32::in_use(clusters, &mut volume, pos / clusters.size + 2),
+                None => Ok(false),
+            },
+            UsedMap::Pieces(used) => {
+                let before = used.range(..=pos).next_back();
+                Ok(before.is_some_and(|(_, end)| pos < *end))
+            }
+        }
+    }
 }
 
 /// The start and end of each partition, or the whole source if it has none.
@@ -124,6 +192,8 @@ fn mbr_partitions(reader: &mut Reader, head: &[u8], sector: u64) -> Result<Vec<(
 struct Volume<'r, 'a> {
     reader: &'r mut Reader<'a>,
     start: u64,
+    /// Set by the filesystem's parser, if it can tell.
+    used: Option<UsedMap>,
 }
 
 impl Volume<'_, '_> {

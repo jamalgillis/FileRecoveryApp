@@ -63,6 +63,9 @@ struct Filter {
     /// Leave out results below this confidence
     #[arg(long, value_enum, default_value = "low")]
     min_confidence: MinConfidence,
+    /// Also list files that were most likely never deleted
+    #[arg(long)]
+    existing: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -262,6 +265,14 @@ fn find(
         );
     }
     report.files.retain(|f| filter.accepts(f));
+    if !filter.existing {
+        let all = report.files.len();
+        report.files.retain(|f| !f.existing);
+        let existing = all - report.files.len();
+        if existing > 0 {
+            eprintln!("Left out {existing} files that still exist; --existing lists them");
+        }
+    }
     eprintln!(
         "Found {} files in {}",
         report.files.len(),

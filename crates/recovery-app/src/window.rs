@@ -12,8 +12,12 @@ use std::{
 use gpui_macos::gpui_kit::prelude::FluentBuilder as _;
 use gpui_macos::{
     ActiveTheme, ButtonVariant, ChoiceItem, IconName, Status, alert, button, button_group,
+    checkbox,
     gpui_kit::{
-        base::input::{InputEvent, InputState},
+        base::{
+            CheckboxState,
+            input::{InputEvent, InputState},
+        },
         *,
     },
     icon,
@@ -730,6 +734,11 @@ impl MainWindow {
                 .text_color(status.color(cx))
                 .child(format!("{label} confidence")),
         )
+        .children(file.existing.then(|| {
+            div()
+                .text_size(rems(0.75))
+                .child("This file most likely still exists.")
+        }))
         .child(
             div()
                 .text_color(theme.secondary)
@@ -744,7 +753,7 @@ impl MainWindow {
 
     fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let results = self.results(cx);
-        let (shown, total) = (results.shown(), results.found.files.len());
+        let (shown, total) = (results.shown(), results.total());
         let mut left = if shown == total {
             format::files(total)
         } else {
@@ -769,7 +778,30 @@ impl MainWindow {
                 format!("{count} selected{hidden}, {size}")
             }
         };
-        status_bar(cx).child(left).child(right)
+        let existing = results.found.existing;
+        let show = results.show_existing;
+        let toggle = (existing > 0).then(|| {
+            let label = format!("Show {} that still exist", format::files(existing));
+            let state = if show {
+                CheckboxState::Checked
+            } else {
+                CheckboxState::Unchecked
+            };
+            let this = cx.weak_entity();
+            checkbox("show-existing", label, state, cx)
+                .self_center()
+                .text_size(rems(0.6875))
+                .on_change(move |_, _, _, cx| {
+                    this.update(cx, |this, cx| {
+                        this.change_rows(cx, |results| {
+                            results.show_existing = !show;
+                            results.refresh();
+                        });
+                    })
+                    .ok();
+                })
+        });
+        status_bar(cx).child(left).children(toggle).child(right)
     }
 }
 

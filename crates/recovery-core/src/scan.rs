@@ -18,7 +18,8 @@ pub struct ScanReport {
 
 /// Finds files in `source`, calling `on_found` as they turn up. Deleted files
 /// the filesystem still describes come first, with their names. Carved files
-/// follow, leaving out those that start where a named one does.
+/// follow, leaving out those that start where a named one does and marking those
+/// that still exist.
 pub fn scan(
     source: &dyn BlockSource,
     signatures: &[Signature],
@@ -31,7 +32,7 @@ pub fn scan(
     let mut seen: HashMap<(u64, u64), usize> = HashMap::new();
     // Some filesystems need a pass over the whole source of their own.
     let mut passes = 1;
-    let deleted = fs::deleted_files(
+    let (deleted, used) = fs::deleted_files(
         &mut reader,
         &mut Control {
             cancel: control.cancel.clone(),
@@ -69,7 +70,14 @@ pub fn scan(
             });
         },
     };
-    carve::carve(&mut reader, signatures, &mut files, on_found, &mut control)?;
+    carve::carve(
+        &mut reader,
+        signatures,
+        &used,
+        &mut files,
+        on_found,
+        &mut control,
+    )?;
     Ok(ScanReport {
         files,
         bad: reader.into_bad_ranges(),

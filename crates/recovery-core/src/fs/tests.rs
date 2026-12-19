@@ -58,6 +58,20 @@ fn ntfs_files_come_back_with_names_folders_and_all_their_pieces() {
 }
 
 #[test]
+fn a_file_that_still_exists_on_ntfs_is_marked() {
+    let mut control = Control {
+        cancel: CancelToken::default(),
+        on_progress: &mut |_| {},
+    };
+    let source = MemSource::new(ntfs());
+    let report = scan(&source, &default_signatures(), &mut |_| {}, &mut control).unwrap();
+    let existing: Vec<_> = report.files.iter().filter(|f| f.existing).collect();
+    // It was written in turns with `fragmented.zip`, and kept.
+    assert_eq!(existing.len(), 1, "{existing:#?}");
+    assert_eq!(existing[0].offset, 974_848);
+}
+
+#[test]
 fn volumes_are_found_through_either_kind_of_partition_table() {
     let volume = ntfs();
     const START: usize = 64;

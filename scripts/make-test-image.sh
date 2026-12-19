@@ -3,13 +3,14 @@
 # and then deleted. Needs no root access.
 #
 # It also leaves fragmented.zip, if given, in several pieces, and a renamed
-# folder that still exists, from which only gone.txt was deleted.
+# folder that still exists, from which only gone.txt was deleted. A copy of
+# photo.jpg, if given, also still exists.
 #
 # usage: make-test-image.sh fat32|exfat|hfs|apfs <folder> <new-image.img>
 set -euo pipefail
 
 if [ $# -ne 3 ]; then
-    sed -n '8s/^# //p' "$0" >&2
+    sed -n '9s/^# //p' "$0" >&2
     exit 2
 fi
 fs=$1 files=$2 image=$3
@@ -63,6 +64,7 @@ if [ -e "$files/fragmented.zip" ]; then
     dd if="$files/fragmented.zip" bs=64k skip=4 2>/dev/null >>"$mount_point/fragmented.zip"
 fi
 echo "this file was not deleted" >"$mount_point/kept.txt"
+if [ -e "$files/photo.jpg" ]; then cp "$files/photo.jpg" "$mount_point/kept.jpg"; fi
 renamed="$mount_point/Renamed to a longer name and still here"
 mkdir "$mount_point/untitled folder"
 mv "$mount_point/untitled folder" "$renamed"
