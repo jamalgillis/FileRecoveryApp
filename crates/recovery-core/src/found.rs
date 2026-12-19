@@ -2,7 +2,7 @@ use std::io;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{BlockSource, Confidence};
+use crate::{BlockSource, Confidence, Error, Result};
 
 /// One piece of a file's data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +76,18 @@ impl FoundFile {
                 _ => false,
             }
     }
+}
+
+/// The first bytes of a file, at most `limit`, for a preview.
+pub fn read_start(source: &dyn BlockSource, file: &FoundFile, limit: u64) -> Result<Vec<u8>> {
+    let failed = || format!("cannot read {}", file.file_name());
+    let contents = Contents::new(source, file)
+        .ok_or_else(|| Error::io(failed())(io::ErrorKind::InvalidInput.into()))?;
+    let mut data = vec![0; file.size.min(limit) as usize];
+    contents
+        .read_exact_at(&mut data, 0)
+        .map_err(Error::io(failed()))?;
+    Ok(data)
 }
 
 /// A file's contents as a source of their own, read through its extents.

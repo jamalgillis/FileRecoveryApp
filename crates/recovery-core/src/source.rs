@@ -2,10 +2,14 @@ use std::{
     fs::File,
     io,
     os::{
-        fd::AsRawFd,
-        unix::fs::{FileExt, FileTypeExt, MetadataExt},
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::{
+            fs::{FileExt, FileTypeExt, MetadataExt},
+            net::UnixStream,
+        },
     },
     path::{Path, PathBuf},
+    process::{Command, Stdio},
 };
 
 use crate::{Error, Result};
@@ -43,7 +47,23 @@ const DKIOCGETBLOCKCOUNT: libc::c_ulong = 0x4008_6419;
 impl FileSource {
     /// `/dev/diskN` is opened through its unbuffered `/dev/rdiskN` twin.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
+        Self::open_with(path.as_ref(), |path| File::open(path))
+    }
+
+    /// Like `open`, but if a device needs more rights, lets macOS ask the user
+    /// for an administrator's password. Nothing runs with those rights except
+    /// Apple's `authopen`, which hands back the device opened read-only.
+    pub fn open_with_permission(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with(path.as_ref(), |path| match File::open(path) {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && path.starts_with("/dev") => {
+                let mut authopen = Command::new("/usr/libexec/authopen");
+                receive_file(authopen.arg("-stdoutpipe").arg(path))
+            }
+            result => result,
+        })
+    }
+
+    fn open_with(path: &Path, open: impl FnOnce(&Path) -> io::Result<File>) -> Result<Self> {
         let context = || format!("cannot open {}", path.display());
         let mut path = path.canonicalize().map_err(Error::io(context()))?;
         if let Some(name) = path.to_str().and_then(|p| p.strip_prefix("/dev/disk")) {
@@ -57,7 +77,7 @@ impl FileSource {
             return Err(Error::UnsupportedSource(path));
         }
 
-        let file = File::open(&path).map_err(Error::io(context()))?;
+        let file = open(&path).map_err(Error::io(context()))?;
         let (len, sector_size) = if is_device {
             let (mut size, mut count) = (0u32, 0u64);
             // SAFETY: both requests write one integer of exactly the type passed.
@@ -88,6 +108,50 @@ impl FileSource {
     pub fn is_device(&self) -> bool {
         self.is_device
     }
+}
+
+/// Runs a command that sends back an open file over its standard output.
+fn receive_file(command: &mut Command) -> io::Result<File> {
+    let (ours, theirs) = UnixStream::pair()?;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(OwnedFd::from(theirs))
+        .stderr(Stdio::null())
+        .spawn()?;
+    // The command still holds the other end until it is dropped, and without
+    // that, a command that sends nothing would leave us waiting.
+    command.stdout(Stdio::null());
+
+    let mut byte = [0u8; 1];
+    let mut part = libc::iovec {
+        iov_base: byte.as_mut_ptr().cast(),
+        iov_len: 1,
+    };
+    // Aligned, and larger than the one descriptor needs.
+    let mut control = [0u64; 8];
+    // SAFETY: the message points at buffers that outlive the call, with their
+    // true sizes. The descriptor is only taken from a complete SCM_RIGHTS
+    // header, and nothing else owns it.
+    let received = unsafe {
+        let mut message: libc::msghdr = std::mem::zeroed();
+        message.msg_iov = &mut part;
+        message.msg_iovlen = 1;
+        message.msg_control = control.as_mut_ptr().cast();
+        message.msg_controllen = size_of_val(&control) as _;
+        let n = libc::recvmsg(ours.as_raw_fd(), &mut message, 0);
+        let header = libc::CMSG_FIRSTHDR(&message);
+        (n >= 0
+            && !header.is_null()
+            && (*header).cmsg_level == libc::SOL_SOCKET
+            && (*header).cmsg_type == libc::SCM_RIGHTS
+            && (*header).cmsg_len as usize >= libc::CMSG_LEN(size_of::<i32>() as u32) as usize)
+            .then(|| File::from_raw_fd(libc::CMSG_DATA(header).cast::<i32>().read_unaligned()))
+    };
+    let status = child.wait()?;
+    received.filter(|_| status.success()).ok_or_else(|| {
+        // Cancelled, or not an administrator.
+        io::Error::new(io::ErrorKind::PermissionDenied, "permission was not given")
+    })
 }
 
 impl BlockSource for FileSource {
@@ -161,6 +225,32 @@ pub(crate) fn read_tolerant(
             Ok(())
         }
         Err(e) => Err(Error::io(format!("read failed at byte {offset}"))(e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+
+    use super::*;
+
+    /// `authopen` itself needs a password, so a script plays its part.
+    #[test]
+    fn an_open_file_can_be_received_from_another_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("disk");
+        std::fs::write(&path, "contents").unwrap();
+        let script = "import os, socket, sys
+out = socket.socket(fileno=1)
+socket.send_fds(out, [b'x'], [os.open(sys.argv[1], os.O_RDONLY)])";
+        let mut sender = Command::new("python3");
+        let mut file = receive_file(sender.args(["-c", script]).arg(&path)).unwrap();
+        let mut text = String::new();
+        file.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "contents");
+
+        let refused = receive_file(&mut Command::new("false")).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
     }
 }
 

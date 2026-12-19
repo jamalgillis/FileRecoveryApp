@@ -6,3 +6,4 @@ publish.workspace = true
 
 [dependencies]
 gpui-macos.workspace = true
+recovery-core = { version = "0.1.0", path = "../recovery-core" }

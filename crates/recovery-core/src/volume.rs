@@ -175,7 +175,7 @@ fn find_backing_file(disk: &str) -> std::result::Result<Option<PathBuf>, String>
     Ok(None)
 }
 
-fn plist_output(tool: &str, args: &[&str]) -> std::result::Result<Dictionary, String> {
+pub(crate) fn plist_output(tool: &str, args: &[&str]) -> std::result::Result<Dictionary, String> {
     let path = match tool {
         "diskutil" => "/usr/sbin/diskutil",
         _ => "/usr/bin/hdiutil",

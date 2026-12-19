@@ -1,30 +1,46 @@
-//! Placeholder window that proves the GPUI stack builds. The real UI is Phase 3.
+//! The app. All recovery logic is in `recovery-core`; this only shows it.
 
-use gpui_macos::{gpui_kit::*, *};
+mod format;
+mod preview;
+mod results;
+mod window;
+mod work;
 
-struct Placeholder;
+use std::path::PathBuf;
 
-impl Render for Placeholder {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(cx.macos().background)
-            .child(title_bar("File Recovery", cx))
-    }
-}
+use gpui_macos::{NativeAssets, gpui_kit::*};
+use window::MainWindow;
+
+actions!(file_recovery, [Quit, OpenImage, CloseWindow]);
 
 fn main() {
+    // An image can be given on the command line.
+    let image = std::env::args_os().nth(1).map(PathBuf::from);
     application()
-        .with_assets(NativeAssets::new(gpui_kit::assets::AllAssets))
+        .with_assets(NativeAssets::new(assets::AllAssets))
         .run(|cx| {
             gpui_macos::init(cx);
-            gpui_macos::open_window(
-                gpui_macos::window_options("File Recovery", cx),
-                cx,
-                |_, cx| cx.new(|_| Placeholder),
-            )
+            cx.on_action(|_: &Quit, cx| cx.quit());
+            cx.bind_keys([
+                KeyBinding::new("cmd-q", Quit, None),
+                KeyBinding::new("cmd-o", OpenImage, None),
+                KeyBinding::new("cmd-w", CloseWindow, None),
+            ]);
+            cx.set_menus([
+                Menu::new("File Recovery").items([MenuItem::action("Quit File Recovery", Quit)]),
+                Menu::new("File").items([
+                    MenuItem::action("Open Image…", OpenImage),
+                    MenuItem::action("Close Window", CloseWindow),
+                ]),
+            ]);
+            // There is nothing to do without the window.
+            cx.on_window_closed(|cx, _| cx.quit()).detach();
+            let mut options = gpui_macos::window_options("File Recovery", cx);
+            options.window_bounds = Some(WindowBounds::centered(size(px(1280.), px(760.)), cx));
+            options.window_min_size = Some(size(px(860.), px(480.)));
+            gpui_macos::open_window(options, cx, |window, cx| {
+                cx.new(|cx| MainWindow::new(image, window, cx))
+            })
             .expect("open window");
             cx.activate(true);
         });
