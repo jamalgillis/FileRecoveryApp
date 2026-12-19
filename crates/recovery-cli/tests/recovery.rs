@@ -77,13 +77,68 @@ impl Drop for Disk {
     }
 }
 
+/// Files in folders, with a fixed date, and one that gets split into pieces.
+fn make_tree(root: &Path) {
+    let nested = root.join("Holiday Photos/2024");
+    fs::create_dir_all(&nested).unwrap();
+    for fixture in fs::read_dir(fixtures()).unwrap() {
+        let fixture = fixture.unwrap().path();
+        fs::copy(&fixture, root.join(fixture.file_name().unwrap())).unwrap();
+    }
+    let photo = nested.join("Beach day \u{2013} 1.jpg");
+    fs::copy(fixtures().join("second.jpg"), &photo).unwrap();
+    sh("touch", &["-t", "202403051011.12", photo.to_str().unwrap()]);
+    fs::write(nested.join("../notes.txt"), "some plain notes\n").unwrap();
+
+    let random = root.join("random.bin");
+    let mut data = vec![0; 700_000];
+    std::io::Read::read_exact(&mut fs::File::open("/dev/urandom").unwrap(), &mut data).unwrap();
+    fs::write(&random, data).unwrap();
+    let zip = root.join("fragmented.zip");
+    sh(
+        "zip",
+        &["-qj0", zip.to_str().unwrap(), random.to_str().unwrap()],
+    );
+    fs::remove_file(random).unwrap();
+}
+
+fn files_in(root: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut folders = vec![root.to_owned()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                files.push(path.strip_prefix(root).unwrap().to_owned());
+            }
+        }
+    }
+    files
+}
+
+/// Whether `found` is `original`. Deleting a file on FAT32 erases the first
+/// letter of short names.
+fn same_path(filesystem: &str, found: &Path, original: &Path) -> bool {
+    let (found, original) = (found.to_str().unwrap(), original.to_str().unwrap());
+    let (found, original) = (found.split('/'), original.split('/'));
+    found.clone().count() == original.clone().count()
+        && found.zip(original).all(|(f, o)| {
+            let shortened = || f.strip_prefix('_') == Some(&o[1..]);
+            f == o || (filesystem == "fat32" && shortened())
+        })
+}
+
 fn recovers_deleted_files(filesystem: &str) {
     let temp = tempfile::tempdir().unwrap();
     let image = temp.path().join("disk.img");
     let image = image.to_str().unwrap();
+    let tree = temp.path().join("tree");
+    make_tree(&tree);
     sh(
         repo().join("scripts/make-test-image.sh").to_str().unwrap(),
-        &[filesystem, fixtures().to_str().unwrap(), image],
+        &[filesystem, tree.to_str().unwrap(), image],
     );
     let (_ram, other_volume) = Disk::ram("HFS+", &format!("rec-{filesystem}-"));
     let path = |name: &str| other_volume.join(name).to_str().unwrap().to_owned();
@@ -110,27 +165,27 @@ fn recovers_deleted_files(filesystem: &str) {
         let folder = path(folder);
         succeeds(
             &[
-                &["recover", "--to", &folder, "--min-confidence", "high"],
+                &["recover", "--to", &folder, "--min-confidence", "medium"],
                 &args[..],
             ]
             .concat(),
         );
-        let recovered: Vec<_> = fs::read_dir(&folder)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .map(|p| (p.extension().unwrap().to_owned(), fs::read(&p).unwrap()))
-            .collect();
-        for fixture in fs::read_dir(fixtures()).unwrap() {
-            let fixture = fixture.unwrap().path();
-            let expected = (
-                fixture.extension().unwrap().to_owned(),
-                fs::read(&fixture).unwrap(),
-            );
+        let folder = Path::new(&folder);
+        let recovered = files_in(folder);
+        for original in files_in(&tree) {
+            let found = recovered
+                .iter()
+                .find(|f| same_path(filesystem, f, &original))
+                .unwrap_or_else(|| panic!("{original:?} is not in {recovered:#?}"));
+            let (found, original) = (folder.join(found), tree.join(original));
             assert!(
-                recovered.contains(&expected),
-                "{filesystem}: {} was not recovered from {folder}",
-                fixture.display()
+                fs::read(&found).unwrap() == fs::read(&original).unwrap(),
+                "{filesystem}: {found:?} has the wrong contents"
             );
+            if original.to_str().unwrap().contains("Beach day") {
+                let date = |p: &Path| p.metadata().unwrap().modified().unwrap();
+                assert_eq!(date(&found), date(&original), "{filesystem}");
+            }
         }
     }
 
@@ -149,6 +204,16 @@ fn recovers_deleted_files_from_fat32() {
 #[test]
 fn recovers_deleted_files_from_exfat() {
     recovers_deleted_files("exfat");
+}
+
+#[test]
+fn recovers_deleted_files_from_hfs_plus() {
+    recovers_deleted_files("hfs");
+}
+
+#[test]
+fn recovers_deleted_files_from_apfs() {
+    recovers_deleted_files("apfs");
 }
 
 #[test]

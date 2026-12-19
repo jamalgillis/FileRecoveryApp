@@ -1,0 +1,165 @@
+use std::io;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{BlockSource, Confidence};
+
+/// One piece of a file's data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Extent {
+    /// Where it is in the source. `None` is a hole that reads as zeros.
+    pub offset: Option<u64>,
+    pub len: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoundFile {
+    /// Where the file starts in the source.
+    pub offset: u64,
+    pub size: u64,
+    /// Lowercase; empty if the name has none.
+    pub extension: String,
+    pub confidence: Confidence,
+    /// Folders and name, separated by `/`, if the filesystem still had them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Seconds since 1970.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified: Option<i64>,
+    /// The pieces in order. Empty means one piece at `offset`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extents: Vec<Extent>,
+    /// The contents, for small files kept inside filesystem metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline: Option<Vec<u8>>,
+}
+
+impl FoundFile {
+    /// A file in one piece, known only by its content.
+    pub(crate) fn unnamed(offset: u64, size: u64, extension: &str, confidence: Confidence) -> Self {
+        Self {
+            offset,
+            size,
+            extension: extension.to_owned(),
+            confidence,
+            path: None,
+            created: None,
+            modified: None,
+            extents: vec![],
+            inline: None,
+        }
+    }
+
+    /// The file's own name, or one made from the offset.
+    pub fn file_name(&self) -> String {
+        let name = self.path.as_deref().and_then(|p| p.rsplit('/').next());
+        if let Some(name) = name.filter(|n| !n.is_empty()) {
+            return name.to_owned();
+        }
+        // The list may come from a file, so keep path separators out.
+        let extension: String = self
+            .extension
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect();
+        format!("{:012x}.{extension}", self.offset)
+    }
+
+    /// Whether the data is one unbroken piece of the source.
+    pub(crate) fn is_contiguous(&self) -> bool {
+        self.inline.is_none()
+            && match self.extents[..] {
+                [] => true,
+                [only] => only.offset.is_some(),
+                _ => false,
+            }
+    }
+}
+
+/// A file's contents as a source of their own, read through its extents.
+pub(crate) struct Contents<'a> {
+    source: &'a dyn BlockSource,
+    file: &'a FoundFile,
+    extents: Vec<Extent>,
+}
+
+impl<'a> Contents<'a> {
+    /// `None` if the file does not fit in the source.
+    pub fn new(source: &'a dyn BlockSource, file: &'a FoundFile) -> Option<Self> {
+        let mut extents = file.extents.clone();
+        if let Some(data) = &file.inline {
+            extents.clear();
+            if data.len() as u64 != file.size {
+                return None;
+            }
+        } else {
+            if extents.is_empty() {
+                extents.push(Extent {
+                    offset: Some(file.offset),
+                    len: file.size,
+                });
+            }
+            let mut covered = 0u64;
+            for extent in &extents {
+                covered = covered.checked_add(extent.len)?;
+                if let Some(offset) = extent.offset
+                    && offset.checked_add(extent.len)? > source.len()
+                {
+                    return None;
+                }
+            }
+            if covered != file.size {
+                return None;
+            }
+        }
+        Some(Self {
+            source,
+            file,
+            extents,
+        })
+    }
+
+    /// The piece holding `pos`: its offset in the source, and the bytes left.
+    fn locate(&self, mut pos: u64) -> Option<(Option<u64>, u64)> {
+        for extent in &self.extents {
+            if pos < extent.len {
+                return Some((extent.offset.map(|o| o + pos), extent.len - pos));
+            }
+            pos -= extent.len;
+        }
+        None
+    }
+}
+
+impl BlockSource for Contents<'_> {
+    fn len(&self) -> u64 {
+        self.file.size
+    }
+
+    fn sector_size(&self) -> u32 {
+        self.source.sector_size()
+    }
+
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        if let Some(data) = &self.file.inline {
+            buf.copy_from_slice(&data[offset as usize..offset as usize + buf.len()]);
+            return Ok(());
+        }
+        let mut done = 0;
+        while done < buf.len() {
+            let (at, left) = self
+                .locate(offset + done as u64)
+                .ok_or(io::ErrorKind::UnexpectedEof)?;
+            let n = left.min((buf.len() - done) as u64) as usize;
+            let part = &mut buf[done..done + n];
+            match at {
+                Some(at) => self.source.read_exact_at(part, at)?,
+                None => part.fill(0),
+            }
+            done += n;
+        }
+        Ok(())
+    }
+}

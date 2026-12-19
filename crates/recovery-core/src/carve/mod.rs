@@ -13,9 +13,11 @@ mod png;
 mod reader;
 mod zip;
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
-use crate::{BadRange, BlockSource, Control, Progress, Result};
+use crate::{Control, FoundFile, Progress, Result};
 pub use reader::Reader;
 
 /// How sure we are that a result is one whole, undamaged file.
@@ -36,27 +38,6 @@ pub struct Carved {
     pub size: u64,
     pub extension: &'static str,
     pub confidence: Confidence,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FoundFile {
-    pub offset: u64,
-    pub size: u64,
-    pub extension: String,
-    pub confidence: Confidence,
-}
-
-impl FoundFile {
-    /// Carved files have no name of their own, so use the offset.
-    pub fn file_name(&self) -> String {
-        // The list may come from a file, so keep path separators out.
-        let extension: String = self
-            .extension
-            .chars()
-            .filter(char::is_ascii_alphanumeric)
-            .collect();
-        format!("{:012x}.{extension}", self.offset)
-    }
 }
 
 /// A file format to look for. Add one to the list passed to [`scan`] to support
@@ -131,26 +112,36 @@ pub fn default_signatures() -> Vec<Signature> {
     ]
 }
 
-#[derive(Debug, Default)]
-pub struct ScanReport {
-    pub files: Vec<FoundFile>,
-    /// Unreadable spans, scanned as if they were zeros.
-    pub bad: Vec<BadRange>,
-}
-
 const SECTOR: u64 = 512;
 const PROGRESS_STEP: u64 = 4 * MIB;
 
-/// Looks for every signature in `source`, calling `on_found` as files turn up.
-pub fn scan(
-    source: &dyn BlockSource,
+/// Whether any of the signature's magics is at the start of `head`.
+pub(crate) fn starts_like(signature: &Signature, head: &[u8; 16]) -> bool {
+    signature
+        .magics
+        .iter()
+        .any(|(at, magic)| head[*at..].starts_with(magic))
+}
+
+/// Looks for every signature in the reader's source and adds what it finds to
+/// `files`, which holds the files already known from the filesystem.
+pub(crate) fn carve(
+    reader: &mut Reader,
     signatures: &[Signature],
+    files: &mut Vec<FoundFile>,
     on_found: &mut dyn FnMut(&FoundFile),
     control: &mut Control,
-) -> Result<ScanReport> {
-    let total = source.len();
-    let mut reader = Reader::new(source, control.cancel.clone());
-    let mut files = Vec::new();
+) -> Result<()> {
+    let total = reader.source_len();
+    // A file known to be damaged does not count: whatever replaced it may be
+    // at the same place. The value is the end, for whole files in one piece.
+    let mut known = HashMap::new();
+    for file in files.iter().filter(|f| f.confidence > Confidence::Low) {
+        let whole = file.confidence == Confidence::High && file.is_contiguous();
+        let end = whole.then_some(file.offset + file.size);
+        let entry = known.entry(file.offset).or_insert(end);
+        *entry = (*entry).max(end);
+    }
     let mut pos = 0;
     let mut next_progress = 0;
     while pos < total {
@@ -159,47 +150,43 @@ pub fn scan(
             next_progress = pos + PROGRESS_STEP;
         }
         let mut next = pos + SECTOR;
+        let already = known.get(&pos);
+        if let Some(Some(end)) = already {
+            pos = (*end).max(pos + 1).next_multiple_of(SECTOR);
+            continue;
+        }
         reader.set_window(pos, total);
         let mut head = [0; 16];
         reader.read(0, &mut head)?;
         for signature in signatures {
-            if !signature
-                .magics
-                .iter()
-                .any(|(at, magic)| head[*at..].starts_with(magic))
-            {
+            if !starts_like(signature, &head) {
                 continue;
             }
             reader.set_window(pos, total.min(pos.saturating_add(signature.max_size)));
-            let Some(carved) = (signature.carve)(&mut reader)? else {
+            let Some(carved) = (signature.carve)(reader)? else {
                 continue;
             };
-            let file = FoundFile {
-                offset: pos,
-                size: carved.size,
-                extension: carved.extension.to_owned(),
-                confidence: if reader.has_bad_bytes(pos, carved.size) {
-                    Confidence::Low
-                } else {
-                    carved.confidence
-                },
+            let confidence = if reader.has_bad_bytes(pos, carved.size) {
+                Confidence::Low
+            } else {
+                carved.confidence
             };
-            on_found(&file);
+            let file = FoundFile::unnamed(pos, carved.size, carved.extension, confidence);
             // Whatever is inside a complete file belongs to it. A damaged one
             // may have run into other files, so keep looking there.
             if file.confidence == Confidence::High {
                 next = (pos + file.size).next_multiple_of(SECTOR);
             }
-            files.push(file);
+            if already.is_none() {
+                on_found(&file);
+                files.push(file);
+            }
             break;
         }
         pos = next;
     }
     (control.on_progress)(Progress { done: total, total });
-    Ok(ScanReport {
-        files,
-        bad: reader.into_bad_ranges(),
-    })
+    Ok(())
 }
 
 #[cfg(test)]

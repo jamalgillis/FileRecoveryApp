@@ -18,7 +18,7 @@ pub struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    pub(super) fn new(source: &'a dyn BlockSource, cancel: CancelToken) -> Self {
+    pub(crate) fn new(source: &'a dyn BlockSource, cancel: CancelToken) -> Self {
         Self {
             source,
             cancel,
@@ -29,7 +29,11 @@ impl<'a> Reader<'a> {
         }
     }
 
-    pub(super) fn set_window(&mut self, start: u64, end: u64) {
+    pub(crate) fn source_len(&self) -> u64 {
+        self.source.len()
+    }
+
+    pub(crate) fn set_window(&mut self, start: u64, end: u64) {
         (self.start, self.end) = (start, end);
     }
 
@@ -88,6 +92,14 @@ impl<'a> Reader<'a> {
         Ok(done)
     }
 
+    /// The `len` bytes at `pos`, or fewer at the end.
+    pub(crate) fn bytes(&mut self, pos: u64, len: u64) -> Result<Vec<u8>> {
+        let len = len.min(self.len().saturating_sub(pos));
+        let mut buf = vec![0; len as usize];
+        self.read(pos, &mut buf)?;
+        Ok(buf)
+    }
+
     /// `None` if fewer than `N` bytes are left.
     pub fn array<const N: usize>(&mut self, pos: u64) -> Result<Option<[u8; N]>> {
         let mut buf = [0; N];
@@ -119,13 +131,13 @@ impl<'a> Reader<'a> {
         Ok(None)
     }
 
-    pub(super) fn has_bad_bytes(&self, offset: u64, len: u64) -> bool {
+    pub(crate) fn has_bad_bytes(&self, offset: u64, len: u64) -> bool {
         self.bad
             .iter()
             .any(|b| b.offset < offset + len && offset < b.offset + b.len)
     }
 
-    pub(super) fn into_bad_ranges(mut self) -> Vec<BadRange> {
+    pub(crate) fn into_bad_ranges(mut self) -> Vec<BadRange> {
         // A block can be read again after leaving the cache.
         self.bad.sort_by_key(|b| b.offset);
         self.bad.dedup_by(|next, kept| {

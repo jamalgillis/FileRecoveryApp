@@ -1,0 +1,102 @@
+//! A full scan: what the filesystem remembers, then signature carving.
+
+use std::collections::HashMap;
+
+use crate::{
+    BadRange, BlockSource, Confidence, Control, FoundFile, Result, Signature,
+    carve::{self, Reader},
+    found::Contents,
+    fs,
+};
+
+#[derive(Debug, Default)]
+pub struct ScanReport {
+    pub files: Vec<FoundFile>,
+    /// Unreadable spans, scanned as if they were zeros.
+    pub bad: Vec<BadRange>,
+}
+
+/// Finds files in `source`, calling `on_found` as they turn up. Deleted files
+/// the filesystem still describes come first, with their names. Carved files
+/// follow, leaving out those that start where a named one does.
+pub fn scan(
+    source: &dyn BlockSource,
+    signatures: &[Signature],
+    on_found: &mut dyn FnMut(&FoundFile),
+    control: &mut Control,
+) -> Result<ScanReport> {
+    let mut reader = Reader::new(source, control.cancel.clone());
+    let mut files: Vec<FoundFile> = Vec::new();
+    // The same data can have several old names, after a rename for example.
+    let mut seen: HashMap<(u64, u64), usize> = HashMap::new();
+    for mut file in fs::deleted_files(&mut reader, control)? {
+        file.confidence = check_contents(source, &file, signatures, control)?;
+        match seen.get(&(file.offset, file.size)) {
+            Some(&i) => {
+                let rank = |f: &FoundFile| (f.confidence, !is_in_trash(f));
+                if rank(&file) > rank(&files[i]) {
+                    files[i] = file;
+                }
+            }
+            None => {
+                seen.insert((file.offset, file.size), files.len());
+                files.push(file);
+            }
+        }
+    }
+    files.iter().for_each(&mut *on_found);
+    carve::carve(&mut reader, signatures, &mut files, on_found, control)?;
+    Ok(ScanReport {
+        files,
+        bad: reader.into_bad_ranges(),
+    })
+}
+
+fn is_in_trash(file: &FoundFile) -> bool {
+    let path = file.path.as_deref().unwrap_or_default();
+    path.split('/')
+        .any(|p| p == ".Trashes" || p == ".Trash" || p.eq_ignore_ascii_case("$RECYCLE.BIN"))
+}
+
+/// Adjusts the filesystem's opinion of a file by looking at its data.
+fn check_contents(
+    source: &dyn BlockSource,
+    file: &FoundFile,
+    signatures: &[Signature],
+    control: &Control,
+) -> Result<Confidence> {
+    if file.inline.is_some() {
+        return Ok(file.confidence);
+    }
+    let Some(contents) = Contents::new(source, file) else {
+        return Ok(Confidence::Low);
+    };
+    let mut reader = Reader::new(&contents, control.cancel.clone());
+    // Erased by TRIM, or never written.
+    if reader.bytes(0, 4096)?.iter().all(|b| *b == 0) {
+        return Ok(Confidence::Low);
+    }
+    let mut head = [0; 16];
+    reader.read(0, &mut head)?;
+    for signature in signatures {
+        if !carve::starts_like(signature, &head) {
+            continue;
+        }
+        let Some(carved) = (signature.carve)(&mut reader)? else {
+            continue;
+        };
+        let damaged = carved.confidence == Confidence::Low || reader.has_bad_bytes(0, file.size);
+        return Ok(if damaged {
+            Confidence::Low
+        } else if carved.confidence == Confidence::High && carved.size == file.size {
+            Confidence::High
+        } else {
+            file.confidence
+        });
+    }
+    // These always start with their signature, so this is something else.
+    Ok(match file.extension.as_str() {
+        "jpg" | "jpeg" | "png" | "gif" | "pdf" | "docx" | "xlsx" | "pptx" => Confidence::Low,
+        _ => file.confidence,
+    })
+}

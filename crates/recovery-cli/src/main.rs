@@ -162,17 +162,18 @@ fn run(command: Command, cancel: CancelToken) -> anyhow::Result<()> {
             } else {
                 writeln!(
                     out,
-                    "{:>14}  {:<5} {:>10}  CONFIDENCE",
-                    "OFFSET", "TYPE", "SIZE"
+                    "{:>14}  {:<5} {:>10}  {:<10}  PATH",
+                    "OFFSET", "TYPE", "SIZE", "CONFIDENCE"
                 )?;
                 for f in &files {
                     writeln!(
                         out,
-                        "{:>14}  {:<5} {:>10}  {}",
+                        "{:>14}  {:<5} {:>10}  {:<10}  {}",
                         f.offset,
                         f.extension,
                         size(f.size),
-                        format!("{:?}", f.confidence).to_lowercase()
+                        format!("{:?}", f.confidence).to_lowercase(),
+                        f.path.as_deref().unwrap_or_default()
                     )?;
                 }
             }

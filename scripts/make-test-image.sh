@@ -1,12 +1,14 @@
 #!/bin/bash
-# Makes a raw disk image holding a FAT32 or exFAT volume on which every file
-# from a folder was saved and then deleted. Needs no root access.
+# Makes a raw disk image of a volume on which everything in a folder was saved
+# and then deleted. Needs no root access.
 #
-# usage: make-test-image.sh fat32|exfat <folder> <new-image.img>
+# It also leaves fragmented.zip, if given, in several pieces.
+#
+# usage: make-test-image.sh fat32|exfat|hfs|apfs <folder> <new-image.img>
 set -euo pipefail
 
 if [ $# -ne 3 ]; then
-    sed -n '5s/^# //p' "$0" >&2
+    sed -n '7s/^# //p' "$0" >&2
     exit 2
 fi
 fs=$1 files=$2 image=$3
@@ -40,14 +42,25 @@ raw=${device/disk/rdisk}
 case $fs in
 fat32) newfs_msdos -F 32 -c 1 -v TESTFAT "$raw" >/dev/null ;;
 exfat) newfs_exfat -v TESTEXFAT "$raw" >/dev/null ;;
+hfs) newfs_hfs -J 8m -v TESTHFS "$raw" >/dev/null ;;
+apfs) newfs_apfs -v TESTAPFS "$raw" >/dev/null ;;
 *) echo "unknown filesystem: $fs" >&2; exit 2 ;;
 esac
 detach
 
 attach -mountpoint "$mount_point"
-for file in "$files"/*; do
-    cp -X "$file" "$mount_point/"
-done
+cp -Rp "$files"/ "$mount_point"
+if [ -e "$files/fragmented.zip" ]; then
+    # Growing two files in turn makes the filesystem interleave them.
+    : >"$mount_point/fragmented.zip"
+    for part in 0 1 2 3; do
+        for name in fragmented.zip between.bin; do
+            dd if="$files/fragmented.zip" bs=64k skip=$part count=1 2>/dev/null >>"$mount_point/$name"
+            sync "$mount_point/$name" 2>/dev/null || sync
+        done
+    done
+    dd if="$files/fragmented.zip" bs=64k skip=4 2>/dev/null >>"$mount_point/fragmented.zip"
+fi
 echo "this file was not deleted" >"$mount_point/kept.txt"
 sync
 detach
@@ -55,7 +68,7 @@ detach
 # Attach again so the files are known to have reached the disk first.
 attach -mountpoint "$mount_point"
 for file in "$files"/*; do
-    rm "$mount_point/$(basename "$file")"
+    rm -rf "$mount_point/$(basename "$file")"
 done
 sync
 detach
