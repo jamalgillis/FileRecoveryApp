@@ -761,7 +761,12 @@ impl MainWindow {
             0 => String::new(),
             n => {
                 let size = ticked.iter().map(|i| results.found.files[*i].size).sum();
-                format!("{} selected, {}", format::count(n), format::size(size))
+                let hidden = match results.ticked_hidden() {
+                    0 => String::new(),
+                    n => format!(" ({} hidden by filter)", format::count(n)),
+                };
+                let (count, size) = (format::count(n), format::size(size));
+                format!("{count} selected{hidden}, {size}")
             }
         };
         status_bar(cx).child(left).child(right)

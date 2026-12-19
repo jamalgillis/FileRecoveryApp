@@ -204,6 +204,15 @@ impl Results {
         self.rows.len()
     }
 
+    /// How many ticked files the filter or search hides.
+    pub fn ticked_hidden(&self) -> usize {
+        let ticked = &self.found.ticked;
+        if ticked.is_empty() || self.rows.len() == self.found.files.len() {
+            return 0;
+        }
+        ticked.len() - self.rows.iter().filter(|i| ticked.contains(i)).count()
+    }
+
     /// The ticked files, in the order they were found.
     pub fn ticked(&self) -> Vec<FoundFile> {
         let mut indexes: Vec<_> = self.found.ticked.iter().copied().collect();
@@ -511,6 +520,9 @@ mod tests {
         // "Select all" covers what is shown, not what is filtered out.
         results.toggle_all();
         assert_eq!(results.ticked().len(), 2);
+        assert_eq!(results.ticked_hidden(), 0);
+        results.set_query("img_9");
+        assert_eq!(results.ticked_hidden(), 1);
         results.filter = 0;
         results.set_query(" TRIP ");
         assert_eq!(names(&results).len(), 2);
