@@ -5,6 +5,7 @@ use std::{
     collections::HashMap,
     mem,
     path::{Path, PathBuf},
+    sync::mpsc::TryRecvError,
     time::Duration,
 };
 
@@ -20,15 +21,19 @@ use gpui_macos::{
     native_spinner, progress, search_field, sidebar, sidebar_item, sidebar_section, status_bar,
     title_bar,
 };
-use recovery_core::{Drive, FoundFile, Progress, drives};
+use recovery_core::{Drive, Error, FoundFile, Progress, RecoverReport, drives};
 
 use crate::{
     CloseWindow, OpenImage, format,
     preview::{self, Preview},
-    results::{FILTERS, Found, Results, confidence},
+    results::{FILTERS, Found, Results, confidence, keep_selection},
     work::{Event, Job, describe, start_recovery, start_scan},
 };
 
+const NOTHING_FOUND: (&str, &str) = (
+    "Nothing found",
+    "No recoverable files were found on this source.",
+);
 const NOT_SCANNED: (&str, &str) = (
     "Ready to scan",
     "Scanning only reads. Nothing is written to this source.",
@@ -49,6 +54,8 @@ struct Running {
     activity: Activity,
     job: Job,
     progress: Option<Progress>,
+    /// A scan got as far as opening its source.
+    opened: bool,
 }
 
 struct Message {
@@ -68,6 +75,8 @@ pub struct MainWindow {
     table: Entity<TableState<Results>>,
     search: Entity<InputState>,
     running: Option<Running>,
+    /// Waiting for the user to choose where to recover to.
+    choosing_folder: bool,
     message: Option<Message>,
     previewed: Option<(FoundFile, Preview)>,
     preview_task: Task<()>,
@@ -81,12 +90,19 @@ impl MainWindow {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         cx.subscribe(&table, |this, table, event, cx| match event {
             TableEvent::SelectRow(row) => {
-                let file = table.read(cx).delegate().file_at(*row).cloned();
-                this.show_preview(file, cx);
+                let results = table.read(cx).delegate();
+                let index = results.index_at(*row);
+                // It may only have moved.
+                if index.is_none() || index != results.selected {
+                    this.show_preview(index, cx);
+                }
             }
             TableEvent::DoubleClickedRow(row) => {
                 table.update(cx, |table, cx| {
-                    table.delegate_mut().toggle(*row);
+                    let results = table.delegate_mut();
+                    if let Some(index) = results.index_at(*row) {
+                        results.toggle(index);
+                    }
                     cx.notify();
                 });
             }
@@ -113,6 +129,7 @@ impl MainWindow {
             table,
             search,
             running: None,
+            choosing_folder: false,
             message: None,
             previewed: None,
             preview_task: Task::ready(()),
@@ -135,12 +152,16 @@ impl MainWindow {
         self.table.update(cx, |table, cx| {
             change(table.delegate_mut());
             table.clear_selection(cx);
-            table.refresh(cx);
         });
         self.show_preview(None, cx);
     }
 
+    fn busy(&self) -> bool {
+        self.running.is_some() || self.choosing_folder
+    }
+
     fn refresh_drives(&mut self, cx: &mut Context<Self>) {
+        self.forget_unplugged(cx);
         let list = cx.background_spawn(async { drives() });
         cx.spawn(async move |this, cx| {
             let list = list.await;
@@ -154,6 +175,21 @@ impl MainWindow {
             .ok();
         })
         .detach();
+    }
+
+    /// Drops results that can no longer be recovered. The next drive to be
+    /// plugged in may get the same name.
+    fn forget_unplugged(&mut self, cx: &mut Context<Self>) {
+        let is_gone = |found: &Found| found.source.as_ref().is_some_and(|s| !s.is_connected());
+        self.stored.retain(|_, found| !is_gone(found));
+        if !self.busy() && is_gone(&self.results(cx).found) {
+            self.change_rows(cx, |results| {
+                results.hint = NOT_SCANNED;
+                results.found = Found::default();
+                results.refresh();
+            });
+            self.fail("This drive was unplugged. Scan it again to recover files.".into());
+        }
     }
 
     fn fail(&mut self, text: String) {
@@ -201,7 +237,7 @@ impl MainWindow {
     }
 
     fn select(&mut self, path: &Path, cx: &mut Context<Self>) {
-        if self.running.is_some() || self.selected.as_deref() == Some(path) {
+        if self.busy() || self.selected.as_deref() == Some(path) {
             return;
         }
         let next = self.stored.remove(path).unwrap_or_default();
@@ -209,7 +245,11 @@ impl MainWindow {
         self.message = None;
         let mut previous = None;
         self.change_rows(cx, |results| {
-            results.hint = NOT_SCANNED;
+            results.hint = if next.finished {
+                NOTHING_FOUND
+            } else {
+                NOT_SCANNED
+            };
             previous = Some(mem::replace(&mut results.found, next));
             results.refresh();
         });
@@ -220,18 +260,27 @@ impl MainWindow {
     }
 
     fn scan(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.selected.clone().filter(|_| self.running.is_none()) else {
+        let Some(path) = self.selected.clone().filter(|_| !self.busy()) else {
             return;
         };
-        self.change_rows(cx, |results| {
-            results.hint = ("Scanning…", "Files appear here as they are found.");
-            results.found = Found::default();
-            results.refresh();
+        self.table.update(cx, |table, _| {
+            table.delegate_mut().hint = ("Scanning…", "Files appear here as they are found.");
         });
         self.run(Activity::Scan, start_scan(&path), cx);
     }
 
     fn recover(&mut self, cx: &mut Context<Self>) {
+        let results = self.results(cx);
+        let files = results.ticked();
+        let Some(source) = results.found.source.clone() else {
+            return;
+        };
+        if self.busy() || files.is_empty() {
+            return;
+        }
+        // The window stays usable behind the panel.
+        self.choosing_folder = true;
+        cx.notify();
         let choice = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -239,25 +288,21 @@ impl MainWindow {
             prompt: Some("Recover Here".into()),
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = choice.await
-                && let Some(folder) = paths.into_iter().next()
-            {
-                this.update(cx, |this, cx| this.recover_to(folder, cx)).ok();
-            }
+            let chosen = match choice.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                _ => None,
+            };
+            this.update(cx, |this, cx| {
+                this.choosing_folder = false;
+                if let Some(folder) = chosen {
+                    let job = start_recovery(source, files, folder);
+                    this.run(Activity::Recover, job, cx);
+                }
+                cx.notify();
+            })
+            .ok();
         })
         .detach();
-    }
-
-    fn recover_to(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
-        let results = self.results(cx);
-        let files = results.ticked();
-        let Some(source) = results.found.source.clone() else {
-            return;
-        };
-        if self.running.is_none() && !files.is_empty() {
-            let job = start_recovery(source, files, folder);
-            self.run(Activity::Recover, job, cx);
-        }
     }
 
     fn run(&mut self, activity: Activity, job: Job, cx: &mut Context<Self>) {
@@ -266,6 +311,7 @@ impl MainWindow {
             activity,
             job,
             progress: None,
+            opened: false,
         });
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -292,21 +338,33 @@ impl MainWindow {
         let mut found = Vec::new();
         let mut opened = None;
         let mut end = None;
-        for event in running.job.events.try_iter() {
-            match event {
-                Event::Opened(source) => opened = Some(source),
-                Event::Found(file) => found.push(file),
-                Event::Progress(progress) => running.progress = Some(progress),
-                event => end = Some(event),
+        loop {
+            match running.job.events.try_recv() {
+                Ok(Event::Opened(source)) => opened = Some(source),
+                Ok(Event::Found(file)) => found.push(file),
+                Ok(Event::Progress(progress)) => running.progress = Some(progress),
+                Ok(event) => end = Some(event),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    // The thread always reports how it ended, unless it crashed.
+                    let crashed = || Event::Failed("Stopped by an error in this app.".into());
+                    end = end.or_else(|| Some(crashed()));
+                    break;
+                }
             }
         }
-        if opened.is_some() || !found.is_empty() {
+        if let Some(source) = opened {
+            running.opened = true;
+            // Only now, so a scan that cannot start costs no results.
+            self.change_rows(cx, |results| {
+                results.found = Found::new(source);
+                results.refresh();
+            });
+        }
+        if !found.is_empty() {
             self.table.update(cx, |table, cx| {
-                let results = table.delegate_mut();
-                if opened.is_some() {
-                    results.found.source = opened;
-                }
-                results.add(found);
+                table.delegate_mut().add(found);
+                keep_selection(table, false, cx);
                 cx.notify();
             });
         }
@@ -317,13 +375,10 @@ impl MainWindow {
     }
 
     fn finish(&mut self, event: Event, cx: &mut Context<Self>) {
-        let scanning = matches!(
-            self.running.take(),
-            Some(Running {
-                activity: Activity::Scan,
-                ..
-            })
-        );
+        let Some(running) = self.running.take() else {
+            return;
+        };
+        let scanning = matches!(running.activity, Activity::Scan);
         let mut unreadable = 0;
         let mut finished = false;
         self.message = match event {
@@ -332,16 +387,7 @@ impl MainWindow {
                 None
             }
             Event::Recovered { report, folder } => {
-                let damaged = report.files.iter().filter(|f| f.unreadable > 0).count();
-                let count = format::files(report.files.len());
-                let (text, status) = if damaged == 0 {
-                    (format!("Recovered {count}."), Status::Success)
-                } else {
-                    let damaged = format::files(damaged);
-                    let text =
-                        format!("Recovered {count}. {damaged} had parts that could not be read.");
-                    (text, Status::Warning)
-                };
+                let (text, status) = summary(&report);
                 Some(Message {
                     text,
                     status,
@@ -354,10 +400,10 @@ impl MainWindow {
                 folder: None,
             }),
             _ => Some(Message {
-                text: if scanning {
+                text: if running.opened && !self.results(cx).found.files.is_empty() {
                     "Scan stopped. The files found so far can be recovered."
                 } else {
-                    "Recovery stopped. Files already saved were kept."
+                    "Scan stopped."
                 }
                 .into(),
                 status: Status::Neutral,
@@ -367,13 +413,12 @@ impl MainWindow {
         if scanning {
             self.table.update(cx, |table, cx| {
                 let results = table.delegate_mut();
-                results.found.finished = finished;
-                results.found.unreadable = unreadable;
-                results.hint = if finished {
-                    (
-                        "Nothing found",
-                        "No recoverable files were found on this source.",
-                    )
+                if running.opened {
+                    results.found.finished = finished;
+                    results.found.unreadable = unreadable;
+                }
+                results.hint = if results.found.finished {
+                    NOTHING_FOUND
                 } else {
                     NOT_SCANNED
                 };
@@ -382,10 +427,19 @@ impl MainWindow {
         }
     }
 
-    fn show_preview(&mut self, file: Option<FoundFile>, cx: &mut Context<Self>) {
+    /// Shows a file, given by its index in the results, or nothing.
+    fn show_preview(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
         self.preview_task = Task::ready(());
-        self.previewed = None;
-        let source = self.results(cx).found.source.clone();
+        if let Some((_, Preview::Image(image))) = self.previewed.take() {
+            // Frees its texture. Deferred, since the window may be in use now.
+            cx.defer(move |cx| cx.drop_image(image, None));
+        }
+        let (file, source) = self.table.update(cx, |table, _| {
+            let results = table.delegate_mut();
+            results.selected = index;
+            let file = index.and_then(|i| results.found.files.get(i).cloned());
+            (file, results.found.source.clone())
+        });
         if let (Some(file), Some(source)) = (file, source) {
             self.previewed = Some((file.clone(), Preview::Loading));
             let load = cx.background_spawn(async move { preview::load(&*source, &file) });
@@ -411,7 +465,7 @@ impl MainWindow {
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let busy = self.running.is_some();
+        let busy = self.busy();
         let item = |index: usize, kind: &'static str, source: &Source, cx: &mut Context<Self>| {
             let selected = self.selected.as_ref() == Some(&source.path);
             let path = source.path.clone();
@@ -495,12 +549,14 @@ impl MainWindow {
             (ButtonVariant::Primary, ButtonVariant::Secondary)
         };
         bar.child(
-            button("scan", scan, first, cx).on_click(cx.listener(|this, _, _, cx| this.scan(cx))),
+            button("scan", scan, first, cx)
+                .disabled(self.choosing_folder)
+                .on_click(cx.listener(|this, _, _, cx| this.scan(cx))),
         )
         .when(scanned, |bar| {
             bar.child(
                 button("recover", recover, second, cx)
-                    .disabled(ticked == 0)
+                    .disabled(ticked == 0 || self.choosing_folder)
                     .on_click(cx.listener(|this, _, _, cx| this.recover(cx))),
             )
         })
@@ -608,7 +664,6 @@ impl MainWindow {
             Preview::Image(image) => img(image.clone())
                 .size_full()
                 .object_fit(ObjectFit::Contain)
-                .with_fallback(move || nothing("This image is damaged").into_any_element())
                 .into_any_element(),
             Preview::Text(text) => div()
                 .id("preview-text")
@@ -705,6 +760,37 @@ impl MainWindow {
     }
 }
 
+/// What became of a recovery, in a few sentences.
+fn summary(report: &RecoverReport) -> (String, Status) {
+    let saved = format::files(report.files.len());
+    let mut text = format!("Recovered {saved}.");
+    let mut status = Status::Success;
+    let damaged = report.files.iter().filter(|f| f.unreadable > 0).count();
+    if damaged > 0 {
+        let damaged = format::files(damaged);
+        text += &format!(" {damaged} had parts that could not be read.");
+        status = Status::Warning;
+    }
+    if let Some(first) = report.failed.first() {
+        let failed = format::files(report.failed.len());
+        let reason = describe(&first.error);
+        text += &format!(" {failed} could not be saved: {}: {reason}.", first.name);
+        status = Status::Warning;
+    }
+    match &report.stopped {
+        None => {}
+        Some(Error::Cancelled) => {
+            text = format!("Stopped. {text}");
+            status = Status::Neutral;
+        }
+        Some(error) => {
+            text = format!("{}. {text}", describe(error));
+            status = Status::Error;
+        }
+    }
+    (text, status)
+}
+
 fn drive_source(drive: Drive) -> Source {
     Source {
         detail: format::size(drive.size),
@@ -745,7 +831,7 @@ impl Render for MainWindow {
             .key_context("FileRecovery")
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &OpenImage, _, cx| {
-                if this.running.is_none() {
+                if !this.busy() {
                     this.open_image(cx);
                 }
             }))

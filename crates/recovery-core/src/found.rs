@@ -2,7 +2,7 @@ use std::io;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{BlockSource, Confidence, Error, Result};
+use crate::{BlockSource, CancelToken, Confidence, Error, Result, source::read_tolerant};
 
 /// One piece of a file's data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,9 +84,13 @@ pub fn read_start(source: &dyn BlockSource, file: &FoundFile, limit: u64) -> Res
     let contents = Contents::new(source, file)
         .ok_or_else(|| Error::io(failed())(io::ErrorKind::InvalidInput.into()))?;
     let mut data = vec![0; file.size.min(limit) as usize];
-    contents
-        .read_exact_at(&mut data, 0)
-        .map_err(Error::io(failed()))?;
+    read_tolerant(
+        &contents,
+        &mut data,
+        0,
+        &CancelToken::default(),
+        &mut vec![],
+    )?;
     Ok(data)
 }
 

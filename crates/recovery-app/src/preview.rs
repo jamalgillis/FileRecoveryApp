@@ -1,17 +1,20 @@
 //! What a file looks like, without recovering it.
 
-use std::sync::Arc;
+use std::{io::Cursor, sync::Arc};
 
-use gpui_macos::gpui_kit::{Image, ImageFormat};
+use gpui_macos::gpui_kit::RenderImage;
+use image::{DynamicImage, Frame, ImageDecoder, ImageError, ImageFormat, ImageReader, ImageResult};
 use recovery_core::{BlockSource, FoundFile, read_start};
 
 const MAX_IMAGE: u64 = 64 << 20;
+/// The preview is smaller than this, even on a Retina display.
+const MAX_SIDE: u32 = 1024;
 const MAX_TEXT: u64 = 32 << 10;
 
 #[derive(Clone)]
 pub enum Preview {
     Loading,
-    Image(Arc<Image>),
+    Image(Arc<RenderImage>),
     Text(String),
     /// Why there is nothing to see.
     None(&'static str),
@@ -23,7 +26,7 @@ pub fn load(source: &dyn BlockSource, file: &FoundFile) -> Preview {
         "jpg" | "jpeg" => Some(ImageFormat::Jpeg),
         "png" => Some(ImageFormat::Png),
         "gif" => Some(ImageFormat::Gif),
-        "webp" => Some(ImageFormat::Webp),
+        "webp" => Some(ImageFormat::WebP),
         "bmp" => Some(ImageFormat::Bmp),
         "tif" | "tiff" => Some(ImageFormat::Tiff),
         _ => None,
@@ -33,7 +36,11 @@ pub fn load(source: &dyn BlockSource, file: &FoundFile) -> Preview {
             return Preview::None("Too large to preview");
         }
         return match read_start(source, file, MAX_IMAGE) {
-            Ok(data) => Preview::Image(Arc::new(Image::from_bytes(format, data))),
+            Ok(data) => match decode(&data, format) {
+                Ok(image) => Preview::Image(image),
+                Err(ImageError::Limits(_)) => Preview::None("Too large to preview"),
+                Err(_) => Preview::None("This image is damaged"),
+            },
             Err(_) => Preview::None("Cannot be read"),
         };
     }
@@ -41,6 +48,25 @@ pub fn load(source: &dyn BlockSource, file: &FoundFile) -> Preview {
         Ok(data) => text(&data).map_or(Preview::None("No preview"), Preview::Text),
         Err(_) => Preview::None("Cannot be read"),
     }
+}
+
+/// Decodes an image, or the first frame of an animation, no larger than needed.
+/// GPUI could do this itself, but keeps every image in memory at full size, and
+/// never finishes on a damaged GIF.
+fn decode(data: &[u8], format: ImageFormat) -> ImageResult<Arc<RenderImage>> {
+    let mut decoder = ImageReader::with_format(Cursor::new(data), format).into_decoder()?;
+    let orientation = decoder.orientation()?;
+    let mut image = DynamicImage::from_decoder(decoder)?;
+    if image.width().max(image.height()) > MAX_SIDE {
+        image = image.thumbnail(MAX_SIDE, MAX_SIDE);
+    }
+    image.apply_orientation(orientation);
+    let mut pixels = image.into_rgba8();
+    // GPUI wants BGRA.
+    for pixel in pixels.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    Ok(Arc::new(RenderImage::new(vec![Frame::new(pixels)])))
 }
 
 /// The data as text, unless it is something else.
@@ -57,7 +83,24 @@ fn text(data: &[u8]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    // GPUI has a `test` of its own.
+    use std::prelude::v1::test;
+
     use super::*;
+
+    #[test]
+    fn images_are_shrunk_and_damaged_ones_are_refused() {
+        let anim = include_bytes!("../../recovery-core/tests/fixtures/anim.gif");
+        let image = decode(anim, ImageFormat::Gif).unwrap();
+        assert_eq!(image.frame_count(), 1);
+        assert!(decode(&anim[..40], ImageFormat::Gif).is_err());
+
+        let mut wide = Cursor::new(Vec::new());
+        let pixels = DynamicImage::new_rgb8(20_000, 10);
+        pixels.write_to(&mut wide, ImageFormat::Png).unwrap();
+        let image = decode(wide.get_ref(), ImageFormat::Png).unwrap();
+        assert_eq!(image.size(0).width.0, MAX_SIDE as i32);
+    }
 
     #[test]
     fn only_text_is_shown_as_text() {

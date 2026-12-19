@@ -10,9 +10,10 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::Duration,
 };
 
-use crate::{Error, Result};
+use crate::{CancelToken, Error, Result};
 
 /// Read-only random access to a device or image. There is deliberately no way
 /// to write through this trait.
@@ -53,14 +54,17 @@ impl FileSource {
     /// Like `open`, but if a device needs more rights, lets macOS ask the user
     /// for an administrator's password. Nothing runs with those rights except
     /// Apple's `authopen`, which hands back the device opened read-only.
-    pub fn open_with_permission(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_with(path.as_ref(), |path| match File::open(path) {
+    /// Cancelling also closes the password prompt.
+    pub fn open_with_permission(path: impl AsRef<Path>, cancel: &CancelToken) -> Result<Self> {
+        let opened = Self::open_with(path.as_ref(), |path| match File::open(path) {
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied && path.starts_with("/dev") => {
                 let mut authopen = Command::new("/usr/libexec/authopen");
-                receive_file(authopen.arg("-stdoutpipe").arg(path))
+                receive_file(authopen.arg("-stdoutpipe").arg(path), cancel)
             }
             result => result,
-        })
+        });
+        cancel.check()?;
+        opened
     }
 
     fn open_with(path: &Path, open: impl FnOnce(&Path) -> io::Result<File>) -> Result<Self> {
@@ -108,15 +112,32 @@ impl FileSource {
     pub fn is_device(&self) -> bool {
         self.is_device
     }
+
+    /// Whether this is still the device at `path`. After a drive is unplugged,
+    /// another one can get its name, or it can come back under a new one.
+    pub fn is_connected(&self) -> bool {
+        !self.is_device || is_at(&self.file, &self.path)
+    }
+}
+
+/// Whether opening `path` would give the same file or device as `file`.
+fn is_at(file: &File, path: &Path) -> bool {
+    let id = |m: std::fs::Metadata| (m.dev(), m.ino(), m.rdev());
+    match (file.metadata(), path.metadata()) {
+        (Ok(open), Ok(named)) => id(open) == id(named),
+        _ => false,
+    }
 }
 
 /// Runs a command that sends back an open file over its standard output.
-fn receive_file(command: &mut Command) -> io::Result<File> {
+fn receive_file(command: &mut Command, cancel: &CancelToken) -> io::Result<File> {
     let (ours, theirs) = UnixStream::pair()?;
+    // Wake up now and then to see whether the user gave up.
+    ours.set_read_timeout(Some(Duration::from_millis(100)))?;
     let mut child = command
         .stdin(Stdio::null())
         .stdout(OwnedFd::from(theirs))
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()?;
     // The command still holds the other end until it is dropped, and without
     // that, a command that sends nothing would leave us waiting.
@@ -138,7 +159,20 @@ fn receive_file(command: &mut Command) -> io::Result<File> {
         message.msg_iovlen = 1;
         message.msg_control = control.as_mut_ptr().cast();
         message.msg_controllen = size_of_val(&control) as _;
-        let n = libc::recvmsg(ours.as_raw_fd(), &mut message, 0);
+        let n = loop {
+            let n = libc::recvmsg(ours.as_raw_fd(), &mut message, 0);
+            let waiting = matches!(
+                io::Error::last_os_error().kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            );
+            if n >= 0 || !waiting {
+                break n;
+            }
+            if cancel.is_cancelled() {
+                let _ = child.kill();
+                break n;
+            }
+        };
         let header = libc::CMSG_FIRSTHDR(&message);
         (n >= 0
             && !header.is_null()
@@ -147,11 +181,22 @@ fn receive_file(command: &mut Command) -> io::Result<File> {
             && (*header).cmsg_len as usize >= libc::CMSG_LEN(size_of::<i32>() as u32) as usize)
             .then(|| File::from_raw_fd(libc::CMSG_DATA(header).cast::<i32>().read_unaligned()))
     };
-    let status = child.wait()?;
-    received.filter(|_| status.success()).ok_or_else(|| {
-        // Cancelled, or not an administrator.
-        io::Error::new(io::ErrorKind::PermissionDenied, "permission was not given")
-    })
+    let output = child.wait_with_output()?;
+    if let Some(file) = received.filter(|_| output.status.success()) {
+        // Other programs we start have no business with it.
+        // SAFETY: this only sets a flag on a descriptor we own.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        return Ok(file);
+    }
+    // Usually cancelled, or not an administrator.
+    let mut reason = String::from("permission was not given");
+    let details = String::from_utf8_lossy(&output.stderr);
+    if let Some(line) = details.lines().find(|l| !l.trim().is_empty()) {
+        reason += &format!(" ({})", line.trim());
+    }
+    Err(io::Error::new(io::ErrorKind::PermissionDenied, reason))
 }
 
 impl BlockSource for FileSource {
@@ -193,7 +238,7 @@ pub(crate) fn read_tolerant(
     source: &dyn BlockSource,
     buf: &mut [u8],
     offset: u64,
-    cancel: &crate::CancelToken,
+    cancel: &CancelToken,
     bad: &mut Vec<BadRange>,
 ) -> Result<()> {
     cancel.check()?;
@@ -243,14 +288,38 @@ mod tests {
         let script = "import os, socket, sys
 out = socket.socket(fileno=1)
 socket.send_fds(out, [b'x'], [os.open(sys.argv[1], os.O_RDONLY)])";
+        let cancel = CancelToken::default();
         let mut sender = Command::new("python3");
-        let mut file = receive_file(sender.args(["-c", script]).arg(&path)).unwrap();
+        let mut file = receive_file(sender.args(["-c", script]).arg(&path), &cancel).unwrap();
         let mut text = String::new();
         file.read_to_string(&mut text).unwrap();
         assert_eq!(text, "contents");
 
-        let refused = receive_file(&mut Command::new("false")).unwrap_err();
+        // SAFETY: reads a flag of an open descriptor.
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
+        assert_eq!(flags, libc::FD_CLOEXEC);
+
+        let refused = receive_file(&mut Command::new("false"), &cancel).unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+
+        // Does not wait for an answer that is no longer wanted.
+        cancel.cancel();
+        let started = std::time::Instant::now();
+        receive_file(Command::new("sleep").arg("60"), &cancel).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    #[test]
+    fn a_replaced_device_is_not_the_one_that_was_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("disk");
+        std::fs::write(&path, "first").unwrap();
+        let file = File::open(&path).unwrap();
+        assert!(is_at(&file, &path));
+        std::fs::remove_file(&path).unwrap();
+        assert!(!is_at(&file, &path));
+        std::fs::write(&path, "second").unwrap();
+        assert!(!is_at(&file, &path));
     }
 }
 

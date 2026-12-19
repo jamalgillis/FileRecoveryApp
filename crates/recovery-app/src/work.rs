@@ -69,7 +69,7 @@ impl Drop for Job {
 pub fn start_scan(path: &Path) -> Job {
     let path = path.to_owned();
     Job::start(move |cancel, send| {
-        let source = Arc::new(FileSource::open_with_permission(&path)?);
+        let source = Arc::new(FileSource::open_with_permission(&path, cancel)?);
         send(Event::Opened(source.clone()));
         let mut control = Control {
             cancel: cancel.clone(),

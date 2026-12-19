@@ -65,10 +65,26 @@ pub const FILTERS: [(&str, Option<Kind>); 6] = [
 pub struct Found {
     pub source: Option<Arc<FileSource>>,
     pub files: Vec<FoundFile>,
+    /// For sorting, one per file.
+    keys: Vec<Keys>,
     /// Indexes into `files`.
     pub ticked: HashSet<usize>,
     pub finished: bool,
     pub unreadable: u64,
+}
+
+impl Found {
+    pub fn new(source: Arc<FileSource>) -> Self {
+        Self {
+            source: Some(source),
+            ..Self::default()
+        }
+    }
+}
+
+struct Keys {
+    name: Vec<u8>,
+    folder: Vec<u8>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -100,6 +116,8 @@ pub struct Results {
     pub filter: usize,
     query: String,
     sort: Option<(usize, ColumnSort)>,
+    /// The file whose row is selected.
+    pub selected: Option<usize>,
     /// Shown when there are no rows.
     pub hint: (&'static str, &'static str),
 }
@@ -113,16 +131,21 @@ fn folder(file: &FoundFile) -> &str {
 impl Results {
     pub fn add(&mut self, files: impl IntoIterator<Item = FoundFile>) {
         let first = self.found.files.len();
-        self.found.files.extend(files);
+        for file in files {
+            self.found.keys.push(Keys {
+                name: natural_key(&file.file_name()),
+                folder: natural_key(folder(&file)),
+            });
+            self.found.files.push(file);
+        }
         let new = first..self.found.files.len();
         if new.is_empty() {
             return;
         }
-        if self.sort.is_some() {
-            self.refresh();
-        } else {
-            let shown: Vec<_> = new.filter(|i| self.matches(*i)).collect();
+        let shown: Vec<_> = new.filter(|i| self.matches(*i)).collect();
+        if !shown.is_empty() {
             self.rows.extend(shown);
+            self.sort_rows();
         }
     }
 
@@ -141,31 +164,40 @@ impl Results {
     }
 
     pub fn refresh(&mut self) {
-        let mut rows: Vec<_> = (0..self.found.files.len())
+        self.rows = (0..self.found.files.len())
             .filter(|i| self.matches(*i))
             .collect();
-        let files = &self.found.files;
+        self.sort_rows();
+    }
+
+    /// Fast if most rows are in order already, as when a few were added.
+    fn sort_rows(&mut self) {
+        let Found { files, keys, .. } = &self.found;
         if let Some((column, direction)) = self.sort {
-            let compare = |a: &FoundFile, b: &FoundFile| match FIELDS[column] {
-                Field::Name => natural(&a.file_name(), &b.file_name()),
-                Field::Kind => a.extension.cmp(&b.extension),
-                Field::Size => a.size.cmp(&b.size),
-                Field::Folder => natural(folder(a), folder(b)),
-                Field::Modified => a.modified.cmp(&b.modified),
-                Field::Confidence => a.confidence.cmp(&b.confidence),
+            let compare = |a: usize, b: usize| match FIELDS[column] {
+                Field::Name => keys[a].name.cmp(&keys[b].name),
+                Field::Kind => files[a].extension.cmp(&files[b].extension),
+                Field::Size => files[a].size.cmp(&files[b].size),
+                Field::Folder => keys[a].folder.cmp(&keys[b].folder),
+                Field::Modified => files[a].modified.cmp(&files[b].modified),
+                Field::Confidence => files[a].confidence.cmp(&files[b].confidence),
                 Field::Tick => Ordering::Equal,
             };
             match direction {
-                ColumnSort::Ascending => rows.sort_by(|a, b| compare(&files[*a], &files[*b])),
-                ColumnSort::Descending => rows.sort_by(|a, b| compare(&files[*b], &files[*a])),
+                ColumnSort::Ascending => self.rows.sort_by(|a, b| compare(*a, *b)),
+                ColumnSort::Descending => self.rows.sort_by(|a, b| compare(*b, *a)),
                 ColumnSort::Default => {}
             }
         }
-        self.rows = rows;
+    }
+
+    /// Which file is in a row. Rows move; this number stays.
+    pub fn index_at(&self, row: usize) -> Option<usize> {
+        self.rows.get(row).copied()
     }
 
     pub fn file_at(&self, row: usize) -> Option<&FoundFile> {
-        self.found.files.get(*self.rows.get(row)?)
+        self.found.files.get(self.index_at(row)?)
     }
 
     pub fn shown(&self) -> usize {
@@ -180,11 +212,9 @@ impl Results {
         indexes.into_iter().map(|i| files[i].clone()).collect()
     }
 
-    pub fn toggle(&mut self, row: usize) {
-        if let Some(index) = self.rows.get(row)
-            && !self.found.ticked.remove(index)
-        {
-            self.found.ticked.insert(*index);
+    pub fn toggle(&mut self, index: usize) {
+        if !self.found.ticked.remove(&index) {
+            self.found.ticked.insert(index);
         }
     }
 
@@ -237,32 +267,50 @@ pub fn confidence(confidence: Confidence) -> (&'static str, Status) {
     }
 }
 
-/// Compares names ignoring case, with numbers by value, like Finder.
-fn natural(a: &str, b: &str) -> Ordering {
-    let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
-    let number = |chars: &mut std::iter::Peekable<std::str::Chars>| {
-        let mut digits = String::new();
+/// Sorts names ignoring case, with numbers by value, like Finder.
+fn natural_key(name: &str) -> Vec<u8> {
+    let mut key = String::new();
+    let mut chars = name.chars().peekable();
+    while let Some(c) = chars.next() {
+        if !c.is_ascii_digit() {
+            key.extend(c.to_lowercase());
+            continue;
+        }
+        let mut number = String::from(c);
         while let Some(digit) = chars.next_if(char::is_ascii_digit) {
-            digits.push(digit);
+            number.push(digit);
         }
-        let digits = digits.trim_start_matches('0').to_owned();
-        (digits.len(), digits)
+        // With the length first, a longer number is a larger one. The zero
+        // keeps numbers where digits belong among other characters.
+        let number = number.trim_start_matches('0');
+        key.push('0');
+        key.extend(char::from_u32(number.len() as u32));
+        key.push_str(number);
+    }
+    key.into_bytes()
+}
+
+/// Moves the selection to where the selected file is after rows have moved, or
+/// clears it if that would scroll the table and `scroll` is false.
+pub fn keep_selection(
+    table: &mut TableState<Results>,
+    scroll: bool,
+    cx: &mut Context<TableState<Results>>,
+) {
+    let results = table.delegate();
+    let Some(row) = table.selected_row() else {
+        return;
     };
-    loop {
-        let order = match (a.peek().copied(), b.peek().copied()) {
-            (None, None) => return Ordering::Equal,
-            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
-                number(&mut a).cmp(&number(&mut b))
-            }
-            (Some(_), Some(_)) => {
-                let lower = |c: Option<char>| c.into_iter().flat_map(char::to_lowercase);
-                lower(a.next()).cmp(lower(b.next()))
-            }
-            (x, y) => return x.is_some().cmp(&y.is_some()),
-        };
-        if order != Ordering::Equal {
-            return order;
-        }
+    if results.selected.is_some() && results.index_at(row) == results.selected {
+        return;
+    }
+    let moved = results
+        .rows
+        .iter()
+        .position(|i| Some(*i) == results.selected);
+    match moved.filter(|row| scroll || table.visible_range().rows().contains(row)) {
+        Some(row) => table.set_selected_row(row, cx),
+        None => table.clear_selection(cx),
     }
 }
 
@@ -315,11 +363,13 @@ impl TableDelegate for Results {
         &mut self,
         column: usize,
         sort: ColumnSort,
-        _: &mut Window,
-        _: &mut Context<TableState<Self>>,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
     ) {
         self.sort = (sort != ColumnSort::Default).then_some((column, sort));
         self.refresh();
+        // The table is busy with this click.
+        cx.defer_in(window, |table, _, cx| keep_selection(table, true, cx));
     }
 
     fn render_th(
@@ -352,15 +402,16 @@ impl TableDelegate for Results {
         let text = self.text(row, FIELDS[column]);
         match FIELDS[column] {
             Field::Tick => {
-                let ticked = self.found.ticked.contains(&self.rows[row]);
+                let index = self.rows[row];
+                let ticked = self.found.ticked.contains(&index);
                 let state = if ticked {
                     CheckboxState::Checked
                 } else {
                     CheckboxState::Unchecked
                 };
-                let tick = checkbox(("tick", row), "", state, cx)
+                let tick = checkbox(("tick", index), "", state, cx)
                     .accessibility_label(format!("Select {}", file.file_name()))
-                    .on_change(on_tick(cx, move |results| results.toggle(row)));
+                    .on_change(on_tick(cx, move |results| results.toggle(index)));
                 div().pt(rems(0.1875)).child(tick).into_any_element()
             }
             Field::Name => div()
@@ -449,7 +500,7 @@ mod tests {
         results.sort = Some((1, ColumnSort::Ascending));
         results.refresh();
         assert_eq!(names(&results), ["IMG_10.jpg"]);
-        results.toggle(0);
+        results.toggle(results.index_at(0).unwrap());
 
         // Arrives later, yet belongs first.
         results.add([file("Trip/img_9.jpg", 2), file("clip.mov", 9)]);
