@@ -16,11 +16,14 @@ const SCRIPT: &str = r#"
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 disk= folder=
 cleanup() {
+    set +e
     [ -z "$folder" ] || umount -f "$folder"
     [ -z "$disk" ] || hdiutil detach -force "$disk"
     [ -z "$folder" ] || rmdir "$folder"
 }
 trap cleanup EXIT
+# If the app is gone before the disk is ready, fail and clean up instead.
+trap '' PIPE
 exec 3>&1 >/dev/null 2>&1
 set -e
 disk=$(hdiutil attach -nomount "ram://$1" </dev/null | awk 'NR == 1 { print $1 }')

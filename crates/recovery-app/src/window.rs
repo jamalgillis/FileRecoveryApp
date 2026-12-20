@@ -788,7 +788,11 @@ impl MainWindow {
                 ButtonVariant::Secondary,
                 cx,
             )
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_quick_look(cx))),
+            .on_click(cx.listener(|this, _, window, cx| {
+                // So the arrow keys choose files.
+                this.table.focus_handle(cx).focus(window, cx);
+                this.toggle_quick_look(cx);
+            })),
         )
         .child(
             div()
