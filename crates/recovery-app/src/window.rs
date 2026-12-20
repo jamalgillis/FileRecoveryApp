@@ -24,8 +24,9 @@ use gpui_macos::{
 use recovery_core::{CancelToken, Drive, Error, FoundFile, Progress, RecoverReport, drives};
 
 use crate::{
-    CloseWindow, OpenImage, format,
+    CloseQuickLook, CloseWindow, OpenImage, ToggleQuickLook, format,
     preview::{self, Preview},
+    quick_look::{self, QuickLook},
     results::{FILTERS, Found, Results, confidence, keep_selection},
     work::{Event, Job, describe, start_recovery, start_scan},
 };
@@ -81,6 +82,10 @@ pub struct MainWindow {
     previewed: Option<(FoundFile, Preview)>,
     preview_task: Task<()>,
     preview_cancel: CancelToken,
+    /// The large preview, while it is open. It follows the selected file.
+    quick_look: Option<QuickLook>,
+    quick_look_task: Task<()>,
+    quick_look_cancel: CancelToken,
     focus: FocusHandle,
 }
 
@@ -135,6 +140,9 @@ impl MainWindow {
             previewed: None,
             preview_task: Task::ready(()),
             preview_cancel: CancelToken::default(),
+            quick_look: None,
+            quick_look_task: Task::ready(()),
+            quick_look_cancel: CancelToken::default(),
             focus,
         };
         this.refresh_drives(cx);
@@ -463,7 +471,71 @@ impl MainWindow {
                 .ok();
             });
         }
+        if self.previewed.is_none() {
+            self.close_quick_look();
+        } else if self.quick_look.is_some() {
+            self.load_quick_look(cx);
+        }
         cx.notify();
+    }
+
+    fn toggle_quick_look(&mut self, cx: &mut Context<Self>) {
+        if self.quick_look.as_ref().is_some_and(|q| !q.is_closed()) {
+            self.close_quick_look();
+        } else if self.previewed.is_some() {
+            self.quick_look = QuickLook::open();
+            self.load_quick_look(cx);
+        }
+    }
+
+    fn close_quick_look(&mut self) {
+        self.quick_look_cancel.cancel();
+        self.quick_look_task = Task::ready(());
+        self.quick_look = None;
+    }
+
+    /// Shows the previewed file in the large preview.
+    fn load_quick_look(&mut self, cx: &mut Context<Self>) {
+        self.quick_look_cancel.cancel();
+        self.quick_look_cancel = CancelToken::default();
+        let source = self.results(cx).found.source.clone();
+        let (Some(quick_look), Some((file, _)), Some(source)) =
+            (&mut self.quick_look, &self.previewed, source)
+        else {
+            return;
+        };
+        quick_look.show_loading(&file.file_name());
+        let file = file.clone();
+        let cancel = self.quick_look_cancel.clone();
+        self.quick_look_task = cx.spawn(async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            let pause = |ms| executor.timer(Duration::from_millis(ms));
+            // Skips the files passed while an arrow key is held down.
+            pause(150).await;
+            let copy =
+                cx.background_spawn(async move { quick_look::copy(&source, &file, &cancel) });
+            let copy = copy.await;
+            this.update(cx, |this, _| {
+                if let Some(quick_look) = &mut this.quick_look {
+                    quick_look.show(copy);
+                }
+            })
+            .ok();
+            // Frees the copy once the user closes the window.
+            loop {
+                pause(500).await;
+                let open = this.update(cx, |this, _| {
+                    let open = this.quick_look.as_ref().is_some_and(|q| !q.is_closed());
+                    if !open {
+                        this.quick_look = None;
+                    }
+                    open
+                });
+                if !open.unwrap_or(false) {
+                    break;
+                }
+            }
+        });
     }
 
     fn selected_source(&self) -> Option<&Source> {
@@ -710,6 +782,19 @@ impl MainWindow {
                 .child(content),
         )
         .child(
+            button(
+                "quick-look",
+                "Quick Look (Space)",
+                ButtonVariant::Secondary,
+                cx,
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                // So the arrow keys choose files.
+                this.table.focus_handle(cx).focus(window, cx);
+                this.toggle_quick_look(cx);
+            })),
+        )
+        .child(
             div()
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(file.file_name()),
@@ -846,6 +931,22 @@ impl Render for MainWindow {
             .on_action(cx.listener(|this, _: &OpenImage, _, cx| {
                 if !this.busy() {
                     this.open_image(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleQuickLook, window, cx| {
+                // A checkbox in the list uses the space bar itself.
+                if this.table.focus_handle(cx).is_focused(window) {
+                    this.toggle_quick_look(cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &CloseQuickLook, _, cx| {
+                // Otherwise the list clears its selection.
+                if this.quick_look.is_some() {
+                    this.close_quick_look();
+                } else {
+                    cx.propagate();
                 }
             }))
             .on_action(|_: &CloseWindow, window, _| window.remove_window())

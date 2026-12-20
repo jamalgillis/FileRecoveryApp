@@ -1,7 +1,9 @@
 //! The app. All recovery logic is in `recovery-core`; this only shows it.
 
 mod format;
+mod memory_disk;
 mod preview;
+mod quick_look;
 mod results;
 mod window;
 mod work;
@@ -11,7 +13,16 @@ use std::path::PathBuf;
 use gpui_macos::{NativeAssets, gpui_kit::*};
 use window::MainWindow;
 
-actions!(file_recovery, [Quit, OpenImage, CloseWindow]);
+actions!(
+    file_recovery,
+    [
+        Quit,
+        OpenImage,
+        CloseWindow,
+        ToggleQuickLook,
+        CloseQuickLook
+    ]
+);
 
 fn main() {
     // An image can be given on the command line.
@@ -25,6 +36,9 @@ fn main() {
                 KeyBinding::new("cmd-q", Quit, None),
                 KeyBinding::new("cmd-o", OpenImage, None),
                 KeyBinding::new("cmd-w", CloseWindow, None),
+                // Only in the list: elsewhere, space types or presses a button.
+                KeyBinding::new("space", ToggleQuickLook, Some("DataTable")),
+                KeyBinding::new("escape", CloseQuickLook, Some("DataTable")),
             ]);
             cx.set_menus([
                 Menu::new("File Recovery").items([MenuItem::action("Quit File Recovery", Quit)]),

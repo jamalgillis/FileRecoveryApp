@@ -32,7 +32,9 @@ Stop using the drive as soon as you notice the loss; anything written to it can 
 cargo run --release -p recovery-app
 ```
 
-Choose a drive, or open an image, and press Scan. Files appear as they are found; filter them by type, search, and select one to preview it. Tick the ones you want and press Recover, then choose a folder on another drive.
+Choose a drive, or open an image, and press Scan. Files appear as they are found; filter them by type, search, and select one to preview it. Press the space bar for a large preview, which also plays video and shows PDF and Office files; the arrow keys move on to other files, and space or Esc closes it. Tick the ones you want and press Recover, then choose a folder on another drive.
+
+The large preview copies the file, up to 2 GB, to a disk that exists only in memory, so the copy is not saved to any drive.
 
 macOS asks for an administrator's password before the app can read a drive. The app itself never gets those rights: Apple's `authopen` opens the drive read-only and hands it over. This replaces the privileged helper in the plan, which needs a Developer ID to run.
 
